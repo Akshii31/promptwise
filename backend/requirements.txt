@@ -1,0 +1,9 @@
+# Runtime
+fastapi==0.162.0
+pydantic==2.14.2
+uvicorn==0.54.0
+python-dotenv==1.2.4
+
+# Testing (FastAPI TestClient is built on HTTPX)
+pytest==9.2.0
+httpx==0.28.1

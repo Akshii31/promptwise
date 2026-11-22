@@ -1,0 +1,77 @@
+@import 'tailwindcss';
+
+@theme inline {
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+
+  --color-canvas: var(--pw-canvas);
+  --color-surface: var(--pw-surface);
+  --color-ink: var(--pw-ink);
+  --color-ink-muted: var(--pw-ink-muted);
+  --color-line: var(--pw-line);
+  --color-brand: var(--pw-brand);
+  --color-brand-soft: var(--pw-brand-soft);
+  --color-brand-contrast: var(--pw-brand-contrast);
+  --color-success: var(--pw-success);
+  --color-success-soft: var(--pw-success-soft);
+  --color-warning: var(--pw-warning);
+  --color-warning-soft: var(--pw-warning-soft);
+  --color-danger: var(--pw-danger);
+  --color-danger-soft: var(--pw-danger-soft);
+}
+
+:root {
+  color-scheme: light dark;
+
+  --pw-canvas: #f5f6f8;
+  --pw-surface: #ffffff;
+  --pw-ink: #101828;
+  --pw-ink-muted: #667085;
+  --pw-line: #e4e7ec;
+  --pw-brand: #4f46e5;
+  --pw-brand-soft: #eef2ff;
+  --pw-brand-contrast: #ffffff;
+  --pw-success: #067647;
+  --pw-success-soft: #ecfdf3;
+  --pw-warning: #b54708;
+  --pw-warning-soft: #fffaeb;
+  --pw-danger: #b42318;
+  --pw-danger-soft: #fef3f2;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --pw-canvas: #0c0e12;
+    --pw-surface: #14171d;
+    --pw-ink: #f2f4f7;
+    --pw-ink-muted: #98a2b3;
+    --pw-line: #262b34;
+    --pw-brand: #818cf8;
+    --pw-brand-soft: #1c2030;
+    --pw-brand-contrast: #111827;
+    --pw-success: #47cd89;
+    --pw-success-soft: #10281c;
+    --pw-warning: #fdb022;
+    --pw-warning-soft: #2a1f0a;
+    --pw-danger: #f97066;
+    --pw-danger-soft: #2a1413;
+  }
+}
+
+html,
+body {
+  margin: 0;
+}
+
+body {
+  @apply bg-canvas font-sans text-ink antialiased;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
