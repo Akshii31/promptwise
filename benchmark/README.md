@@ -28,8 +28,10 @@ pip install tiktoken==0.12.0
 ```
 
 The extension has no tokenizer of its own, so the benchmark shells out to Python for
-exactly this. If `tiktoken` or the encoding data is missing, the run **fails with exit
-code 2** instead of falling back to a characters-per-token guess.
+exactly this. It tries `python3`, then `python`, then `py -3`, so the same command works
+on macOS, Linux and Windows without copying an interpreter into the project. If none is
+found, or `tiktoken` is missing, the run **fails with a clear error** instead of falling
+back to a characters-per-token guess.
 
 The exit code is `0` when every protected detail survived, `1` when any prompt lost one
 (so the run can gate a build), and `2` when the tokenizer is unavailable.

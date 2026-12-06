@@ -165,6 +165,17 @@ export function findLostContent(original: string, candidate: string): string[] {
   return lost;
 }
 
+/** How many dropped details the warning names before it starts counting the rest. */
+const MAX_LISTED_DETAILS = 5;
+
+/** "a, b, c, d, e and 3 more" — a long list must not swamp the panel. */
+export function summariseDetails(details: readonly string[]): string {
+  if (details.length <= MAX_LISTED_DETAILS) return details.join(', ');
+  const listed = details.slice(0, MAX_LISTED_DETAILS).join(', ');
+  const remaining = details.length - MAX_LISTED_DETAILS;
+  return `${listed} and ${remaining} more`;
+}
+
 function truncate(value: string, max: number): string {
   const flat = value.replace(/\s+/g, ' ').trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
@@ -499,7 +510,23 @@ export function optimizeLocally(
       changeSummary: [],
       preservedRequirements: describePreserved(original),
       warnings: [
-        `Kept the original: the rewrite would have dropped ${lost.join(', ')}.`,
+        `Kept the original: the rewrite would have dropped ${summariseDetails(lost)}.`,
+      ],
+    };
+  }
+
+  // Never-worse rule: a rewrite that does not strictly reduce the token count is not a
+  // saving. Return the original byte for byte rather than a same-size or longer prompt.
+  const beforeTokens = estimateTokens(original);
+  const afterTokens = estimateTokens(candidate);
+  if (afterTokens >= beforeTokens) {
+    return {
+      optimizedPrompt: original,
+      changeSummary: [],
+      preservedRequirements: describePreserved(original),
+      warnings: [
+        `No safe savings: the rewrite was ${afterTokens} tokens against ${beforeTokens} ` +
+          'for the original, so the original was kept unchanged.',
       ],
     };
   }

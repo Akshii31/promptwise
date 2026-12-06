@@ -234,26 +234,47 @@ function loadPrompts(path: string): PromptEntry[] {
   });
 }
 
+/**
+ * Interpreter candidates, in order: Unix name, then the Windows `python`, then the
+ * Windows launcher. Tried in sequence so no copied `python.exe` is needed and the same
+ * script works on macOS, Linux and Windows.
+ */
+const PYTHON_CANDIDATES: readonly (readonly string[])[] = [
+  ['python3'],
+  ['python'],
+  ['py', '-3'],
+];
+
 /** Real token counts from tiktoken, via one Python process for the whole run. */
 function tokenize(items: { id: string; text: string }[]): Map<string, number> {
-  const result = spawnSync('python3', [resolve(HERE, 'tokenize.py')], {
-    input: items.map((item) => JSON.stringify(item)).join('\n'),
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-  });
+  const script = resolve(HERE, 'tokenize.py');
+  const input = items.map((item) => JSON.stringify(item)).join('\n');
 
-  if (result.error) {
-    throw new Error(
-      `could not run the tokenizer: ${result.error.message}. ` +
-        'The benchmark needs python3 with tiktoken installed (see benchmark/README.md).',
-    );
-  }
-  if (result.status !== 0) {
-    throw new Error(`tokenizer failed: ${(result.stderr || '').trim()}`);
+  let lastError = '';
+  for (const [command, ...args] of PYTHON_CANDIDATES) {
+    const result = spawnSync(command, [...args, script], {
+      input,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+
+    // ENOENT means this interpreter is not on PATH; try the next candidate.
+    if (result.error) {
+      lastError = `${command}: ${result.error.message}`;
+      continue;
+    }
+    if (result.status !== 0) {
+      throw new Error(`tokenizer failed (${command}): ${(result.stderr || '').trim()}`);
+    }
+
+    const parsed = JSON.parse(result.stdout) as { id: string; tokens: number }[];
+    return new Map(parsed.map((row) => [row.id, row.tokens]));
   }
 
-  const parsed = JSON.parse(result.stdout) as { id: string; tokens: number }[];
-  return new Map(parsed.map((row) => [row.id, row.tokens]));
+  throw new Error(
+    `could not run the tokenizer with python3, python or py -3. Last error: ${lastError}. ` +
+      'The benchmark needs Python 3 with tiktoken installed (see benchmark/README.md).',
+  );
 }
 
 function percentSaved(before: number, after: number): number {

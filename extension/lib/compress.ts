@@ -131,12 +131,47 @@ function parsesAsJson(candidate: string): boolean {
 }
 
 /** Same shape, so nothing but whitespace changed. */
+/**
+ * The JSON guard: parse both versions and compare the values.
+ *
+ * Deliberately not a text search for the original block. The minified text is what gets
+ * shown, so the only safe check is "does this still mean the same thing?" — parse both,
+ * compare deeply. `JSON.stringify` is used purely as a canonical form for comparison; it
+ * never produces output. Numbers like `1.50` and `1e5`, nested arrays and unicode all
+ * normalise the same on both sides, so only a genuine value change can fail.
+ */
 function sameJson(before: string, after: string): boolean {
+  if (before === after) return true;
+  let left: unknown;
+  let right: unknown;
   try {
-    return JSON.stringify(JSON.parse(before)) === JSON.stringify(JSON.parse(after));
+    left = JSON.parse(before);
+    right = JSON.parse(after);
   } catch {
     return false;
   }
+  return deepEqual(left, right);
+}
+
+function deepEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left === 'number' && typeof right === 'number') {
+    return Number.isNaN(left) && Number.isNaN(right);
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+      return false;
+    }
+    return left.every((value, index) => deepEqual(value, right[index]));
+  }
+  if (left && right && typeof left === 'object' && typeof right === 'object') {
+    const a = left as Record<string, unknown>;
+    const b = right as Record<string, unknown>;
+    const keys = Object.keys(a);
+    if (keys.length !== Object.keys(b).length) return false;
+    return keys.every((key) => key in b && deepEqual(a[key], b[key]));
+  }
+  return false;
 }
 
 function compressJson(segment: string): { text: string; changed: number; edits: Edit[] } {

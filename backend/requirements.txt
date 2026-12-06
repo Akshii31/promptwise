@@ -1,5 +1,14 @@
 # Runtime
-fastapi==0.165.0
+# fastapi 0.165.x calls opentelemetry._logs.get_logger("fastapi", __version__,
+# logger_provider, schema_url=...). opentelemetry-api 1.46.0 changed that
+# function to a keyword-only signature, so the positional call raises
+# `TypeError: get_logger() takes 1 positional argument but 3 ... were given`.
+# 1.45.3 still has the positional arguments and makes the suite pass.
+opentelemetry-api==1.45.3
+# Upper-bounded rather than exact: the next minor of either may change the
+# telemetry call signature again, which is exactly the breakage being pinned out.
+fastapi>=0.165.0,<0.166.0
+starlette>=1.10.0,<1.11.0
 pydantic==2.14.4
 uvicorn==0.54.0
 python-dotenv==1.2.4
@@ -11,6 +20,3 @@ tiktoken==0.12.0
 # Testing (FastAPI TestClient is built on HTTPX)
 pytest==9.2.0
 httpx==0.28.1
-
-# otel 1.46 made get_logger args keyword-only; FastAPI 0.165 calls them positionally
-opentelemetry-api==1.45.3

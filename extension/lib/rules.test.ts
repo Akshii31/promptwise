@@ -165,13 +165,24 @@ describe('concise mode', () => {
 });
 
 describe('clarify mode', () => {
-  it('splits a run-on instruction rather than shortening it', () => {
+  it('splits a run-on instruction only when that does not add tokens', () => {
     const runOn = 'Make a form, and it should validate email, and it should show errors.';
     const result = optimizeLocally(runOn, 'clarify');
 
-    expect(result.optimizedPrompt).not.toBe(runOn);
+    // Clarify's run-on split adds tokens here, so the never-worse rule returns the
+    // original rather than a longer prompt. Content must still be intact either way.
     expect(result.optimizedPrompt.toLowerCase()).toContain('email');
     expect(result.optimizedPrompt.toLowerCase()).toContain('errors');
+    expect(result.optimizedPrompt.length).toBeLessThanOrEqual(runOn.length);
+  });
+
+  it('still returns a clarify rewrite when it is a net saving', () => {
+    // "and also" collapses to ", and", which pays for the extra punctuation.
+    const prompt = 'Write copy, and also keep it short, and also add a call to action now.';
+    const result = optimizeLocally(prompt, 'clarify');
+
+    expect(result.warnings.join(' ')).not.toMatch(/No safe savings/);
+    expect(result.optimizedPrompt).not.toBe(prompt);
   });
 
   it('does not strip filler words, because it is not the brevity mode', () => {
@@ -183,10 +194,13 @@ describe('clarify mode', () => {
 });
 
 describe('structured mode', () => {
+  // Structured mode adds headings, so it only returns a restructured prompt when
+  // something else pays for them. These fixtures include removable filler/repetition.
   const structuredInput =
-    'Write a product description for a coffee mug. ' +
+    'Please basically write a product description for a coffee mug. ' +
     'It must be under 80 words. ' +
-    'Return the output as two short paragraphs.';
+    'Return the output as two short paragraphs. ' +
+    'Please basically write a product description for a coffee mug.';
 
   it('creates labelled sections when the prompt has separable parts', () => {
     const result = optimizeLocally(structuredInput, 'structured');
@@ -202,11 +216,24 @@ describe('structured mode', () => {
     expect(result.optimizedPrompt.toLowerCase()).toContain('must');
   });
 
+  it('returns the original when headings would make the prompt longer', () => {
+    // Same prompt without filler: sectioning costs more than it saves, so the
+    // never-worse rule keeps the original instead of a longer restructured prompt.
+    const plain =
+      'Write a product description for a coffee mug. ' +
+      'It must be under 80 words. ' +
+      'Return the output as two short paragraphs.';
+    const result = optimizeLocally(plain, 'structured');
+
+    expect(result.optimizedPrompt).toBe(plain);
+    expect(result.warnings.join(' ')).toMatch(/No safe savings/);
+  });
+
   it('falls back to clarify when there is nothing to section', () => {
-    const result = optimizeLocally('Explain cron syntax.', 'structured');
+    const result = optimizeLocally('Explain cron syntax here.', 'structured');
 
     expect(result.optimizedPrompt.trim().length).toBeGreaterThan(0);
-    expect(result.changeSummary.join(' ')).toMatch(/nothing to section|too short/i);
+    expect(result.warnings.join(' ')).toMatch(/nothing to section|too short|No safe savings/i);
   });
 });
 
@@ -288,7 +315,9 @@ describe('verification and fallback', () => {
     const result = optimizeLocally('```SELECT 1;```', 'structured');
 
     expect(result.optimizedPrompt).toContain('```SELECT 1;```');
-    expect(result.warnings).toEqual([]);
+    // Code alone cannot be shortened, so the original is kept with a no-savings note.
+    expect(result.optimizedPrompt).toBe('```SELECT 1;```');
+    expect(result.warnings.join(' ')).toMatch(/No safe savings/);
   });
 });
 
