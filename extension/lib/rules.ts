@@ -26,6 +26,7 @@ import {
   compressSegment,
   restorePayloads,
 } from './compress.ts';
+import { jsonBlockSurvives, jsonValuesIn } from './json-value.ts';
 
 const FENCE_OPEN = '\uE004';
 const FENCE_CLOSE = '\uE005';
@@ -70,17 +71,54 @@ type Shielded = {
   spans: string[];
 };
 
+type Span = { start: number; end: number; text: string };
+
+/**
+ * Replace protected spans with opaque tokens.
+ *
+ * Every pattern is matched against the **original** input, then overlapping matches are
+ * dropped (earliest start wins, longest first at the same start). Substituting pattern by
+ * pattern instead would mean a later pattern sees earlier sentinels: a quoted URL became
+ * the span `""\uE0000\uE001""`, which can never appear in any output and made the
+ * verbatim check fail even when the text was returned unchanged.
+ */
 function protect(input: string): Shielded {
-  const spans: string[] = [];
-  let text = input;
+  const found: Span[] = [];
 
   for (const pattern of PROTECTED_PATTERNS) {
-    text = text.replace(pattern, (match) => {
-      const index = spans.length;
-      spans.push(match);
-      return `${OPEN}${index}${CLOSE}`;
-    });
+    const scanner = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
+    let match: RegExpExecArray | null;
+    while ((match = scanner.exec(input)) !== null) {
+      if (match[0].length === 0) {
+        scanner.lastIndex += 1;
+        continue;
+      }
+      found.push({ start: match.index, end: match.index + match[0].length, text: match[0] });
+    }
   }
+
+  // Earliest first, and the longest match at the same start, so a fenced block wins over
+  // the inline-code or quoted-string pattern that overlaps it.
+  found.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const spans: string[] = [];
+  const accepted: Span[] = [];
+  let floor = -1;
+  for (const span of found) {
+    if (span.start < floor) continue;
+    accepted.push(span);
+    spans.push(span.text);
+    floor = span.end;
+  }
+
+  let text = '';
+  let cursor = 0;
+  for (let index = 0; index < accepted.length; index += 1) {
+    const span = accepted[index]!;
+    text += input.slice(cursor, span.start) + `${OPEN}${index}${CLOSE}`;
+    cursor = span.end;
+  }
+  text += input.slice(cursor);
 
   return { text, spans };
 }
@@ -156,10 +194,18 @@ export function findLostContent(original: string, candidate: string): string[] {
     if (has < had) lost.push(`constraint "${word}"`);
   }
 
-  // URLs and code must survive verbatim.
+  // Every JSON value on each side, computed once, so a span that parses as JSON can be
+  // decided by meaning instead of raw text.
+  const candidateJsonValues = jsonValuesIn(candidate).map((entry) => entry.value);
+
+  // URLs and code must survive verbatim. A span that is itself JSON is exempt when the
+  // candidate still holds an equal value: minifying removes whitespace only, so quoted
+  // strings and numeric-looking strings inside it legitimately stop matching as text.
   const { spans } = protect(original);
   for (const span of spans) {
-    if (!candidate.includes(span)) lost.push(`verbatim "${truncate(span, 40)}"`);
+    if (candidate.includes(span)) continue;
+    if (jsonBlockSurvives(span, candidateJsonValues)) continue;
+    lost.push(`verbatim "${truncate(span, 40)}"`);
   }
 
   return lost;

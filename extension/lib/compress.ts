@@ -21,6 +21,8 @@
  * them. The caller restores them verbatim.
  */
 
+import { balancedSlice, sameJsonValue } from './json-value.ts';
+
 /** Distinct from the code/URL sentinels in `rules.ts`, so the two cannot collide. */
 export const PAYLOAD_OPEN = '\uE002';
 export const PAYLOAD_CLOSE = '\uE003';
@@ -92,35 +94,6 @@ function stripJsonWhitespace(source: string): string {
 }
 
 /** Find the balanced `{...}` or `[...]` starting at `start`, or null. */
-function balancedSlice(text: string, start: number): string | null {
-  const opener = text[start];
-  if (opener !== '{' && opener !== '[') return null;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let index = start; index < text.length; index += 1) {
-    const char = text[index]!;
-
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-
-    if (char === '"') inString = true;
-    else if (char === '{' || char === '[') depth += 1;
-    else if (char === '}' || char === ']') {
-      depth -= 1;
-      if (depth === 0) return text.slice(start, index + 1);
-    }
-  }
-
-  return null;
-}
-
 function parsesAsJson(candidate: string): boolean {
   try {
     JSON.parse(candidate);
@@ -128,50 +101,6 @@ function parsesAsJson(candidate: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Same shape, so nothing but whitespace changed. */
-/**
- * The JSON guard: parse both versions and compare the values.
- *
- * Deliberately not a text search for the original block. The minified text is what gets
- * shown, so the only safe check is "does this still mean the same thing?" — parse both,
- * compare deeply. `JSON.stringify` is used purely as a canonical form for comparison; it
- * never produces output. Numbers like `1.50` and `1e5`, nested arrays and unicode all
- * normalise the same on both sides, so only a genuine value change can fail.
- */
-function sameJson(before: string, after: string): boolean {
-  if (before === after) return true;
-  let left: unknown;
-  let right: unknown;
-  try {
-    left = JSON.parse(before);
-    right = JSON.parse(after);
-  } catch {
-    return false;
-  }
-  return deepEqual(left, right);
-}
-
-function deepEqual(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (typeof left === 'number' && typeof right === 'number') {
-    return Number.isNaN(left) && Number.isNaN(right);
-  }
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
-      return false;
-    }
-    return left.every((value, index) => deepEqual(value, right[index]));
-  }
-  if (left && right && typeof left === 'object' && typeof right === 'object') {
-    const a = left as Record<string, unknown>;
-    const b = right as Record<string, unknown>;
-    const keys = Object.keys(a);
-    if (keys.length !== Object.keys(b).length) return false;
-    return keys.every((key) => key in b && deepEqual(a[key], b[key]));
-  }
-  return false;
 }
 
 function compressJson(segment: string): { text: string; changed: number; edits: Edit[] } {
@@ -194,7 +123,7 @@ function compressJson(segment: string): { text: string; changed: number; edits: 
     // Only worth touching if it parses and actually has whitespace to remove.
     const minified = stripJsonWhitespace(candidate);
     const worthwhile = minified.length < candidate.length;
-    if (worthwhile && parsesAsJson(candidate) && sameJson(candidate, minified)) {
+    if (worthwhile && parsesAsJson(candidate) && sameJsonValue(candidate, minified)) {
       edits.push({ start: index, end: index + candidate.length, replacement: minified });
       index += candidate.length;
       continue;
