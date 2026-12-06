@@ -1,0 +1,4 @@
+/* Design tokens and base styles live in theme.css, which every entrypoint imports.
+   This file only exists so a stylesheet can be added per-surface without duplicating
+   the palette. Do not define colours here. */
+@import './theme.css';

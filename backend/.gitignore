@@ -18,3 +18,8 @@ __pycache__/
 .mypy_cache/
 .coverage
 htmlcov/
+
+# The SQLite quota database (QUOTA_BACKEND=sqlite). Runtime state, not source.
+*.db
+*.db-wal
+*.db-shm

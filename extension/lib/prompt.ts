@@ -1,7 +1,17 @@
 import type { OptimizationMode, TargetModel } from '@/types/optimization';
 
-/** Single source of truth for the editor limit; raise it when the backend supports more. */
-export const PROMPT_MAX_CHARS = 8000;
+/**
+ * Single source of truth for the editor limit on this side.
+ *
+ * This MUST equal the backend's `MAX_INPUT_CHARS` default (4000). The API rejects
+ * anything longer with a 422, so an editor limit above it lets a user paste a prompt
+ * that can never be submitted. `test/limits.test.ts` parses the backend config and
+ * fails if the two drift apart.
+ *
+ * To raise it, change both: this constant and `MAX_INPUT_CHARS` in
+ * `backend/app/core/config.py` (and the deployed environment variable).
+ */
+export const PROMPT_MAX_CHARS = 4000;
 
 export type TargetModelOption = {
   id: TargetModel;

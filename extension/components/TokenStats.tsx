@@ -18,9 +18,13 @@ export function TokenStats({ result }: TokenStatsProps) {
     { label: 'Reduction', value: formatPercent(result.reductionPercent) },
   ];
 
-  const note = result.tokenCountMethod
-    ? METHOD_NOTES[result.tokenCountMethod]
-    : `${UNAVAILABLE} until the optimization service is connected.`;
+  const isFallback = result.fallbackUsed === true;
+
+  const note = isFallback
+    ? 'Your prompt was returned unchanged, so nothing was saved.'
+    : result.tokenCountMethod
+      ? METHOD_NOTES[result.tokenCountMethod]
+      : `${UNAVAILABLE}: there is no reliable counter for this target model, so no figure is shown.`;
 
   return (
     <div>

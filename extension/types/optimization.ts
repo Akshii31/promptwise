@@ -27,6 +27,14 @@ export type OptimizationResult = {
   validationStatus: ValidationStatus;
   validationIssues: string[];
   changeSummary: string[];
+  /** Instructions, facts, and formats the service confirmed are still intact. */
+  preservedRequirements: string[];
+  /**
+   * True when the service returned the user's exact original prompt because the
+   * rewrite would have dropped a protected detail. Nothing was saved in that case, so
+   * the UI must not present it as an optimization.
+   */
+  fallbackUsed: boolean;
 };
 
 /**

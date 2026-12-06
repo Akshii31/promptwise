@@ -1,9 +1,11 @@
 """Authentication dependency for PromptWise.
 
-Every protected endpoint requires a valid Firebase ID token presented in the
+Every protected endpoint requires a valid Firebase ID token in the
 ``Authorization: Bearer <token>`` header. The token is verified with the
-server-side Firebase Admin SDK, so the uid and other claims have not been
-trusted from anything the browser sent.
+server-side Firebase Admin SDK, so the uid and other claims are server-verified
+and never trusted from the request body.
+
+The returned identity carries no token material and no prompt content.
 """
 
 from __future__ import annotations
@@ -17,14 +19,13 @@ from app.core.firebase import (
     AuthUnavailableError,
     FirebaseConfigurationError,
     TokenValidationFailure,
-    get_auth,
     get_firebase_project_id,
     verify_id_token,
 )
 
 logger = logging.getLogger(__name__)
 
-_SCHEME = "Bearer"
+_SCHEME = "bearer"
 
 
 class MissingTokenError(HTTPException):
@@ -32,6 +33,7 @@ class MissingTokenError(HTTPException):
         super().__init__(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing Firebase ID token in Authorization header.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
 
@@ -40,6 +42,7 @@ class InvalidTokenError(HTTPException):
         super().__init__(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired Firebase ID token.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
 
@@ -57,32 +60,25 @@ def get_current_user(
         ),
     ] = None,
 ) -> dict:
-    """Return the authenticated user as a dict of claims.
+    """Return the authenticated user as a dict of non-sensitive claims.
 
-    Raises a 401 when the token is absent, expired, malformed, or not issued by
-    Firebase for this project. The returned claims are the server-verified
-    result of a Firebase Admin SDK signature check.
+    Raises 401 when the token is absent, malformed, expired, or not issued by
+    Firebase for this project, and 503 when Firebase cannot be reached.
     """
     if not authorization:
         raise MissingTokenError()
 
     parts = authorization.strip().split()
-    if len(parts) != 2 or parts[0].lower() != _SCHEME.lower():
+    if len(parts) != 2 or parts[0].lower() != _SCHEME:
         raise InvalidTokenError()
 
-    _id_token = parts[1]
+    id_token = parts[1]
     try:
-        claims = verify_id_token(_id_token)
+        claims = verify_id_token(id_token)
     except TokenValidationFailure as exc:
         logger.warning("Authentication failed: %s", exc)
         raise InvalidTokenError() from exc
-    except AuthUnavailableError as exc:
-        logger.error("Authentication service unavailable: %s", exc)
-        raise AuthError(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Authentication service unavailable.",
-        ) from exc
-    except AuthUnavailableError as exc:
+    except (AuthUnavailableError, FirebaseConfigurationError) as exc:
         logger.error("Authentication service unavailable: %s", exc)
         raise AuthError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -104,14 +100,11 @@ def get_current_user(
         "email": claims.get("email"),
         "name": claims.get("name"),
         "picture": claims.get("picture"),
-        "federated_identity": claims.get("federated_identity"),
         "firebase_project_id": get_firebase_project_id(),
         "aud": claims.get("aud"),
         "iss": claims.get("iss"),
-        "auth_time": claims.get("auth_time"),
         "exp": claims.get("exp"),
         "iat": claims.get("iat"),
-        "token_used": _id_token,
     }
 
 

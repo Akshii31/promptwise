@@ -1,457 +1,564 @@
 """Automated tests for ``POST /v1/optimize``.
 
-Every provider response is mocked: no paid API call is executed automatically.
+Every provider response is mocked through one seam (``_create_response``): no paid
+API call is executed automatically, and no real Firebase token is verified. Status
+codes are asserted exactly; a test that accepts "422 or 503" hides a broken pipeline.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from unittest.mock import MagicMock, patch
+import logging
+from dataclasses import replace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
 
-from app.core.config import Settings
 from app.main import create_app
+from app.schemas.optimize import OptimizationRequest
 from app.services.optimization import (
-    OptimizationService,
     OptimizationUnavailableError,
-    OptimizationValidationError,
     build_optimization_service,
 )
-
-# A real-looking Firebase ID token payload. It is never verified against Google;
-# the auth path is monkeypatched in tests so the provider layers are exercised
-# deterministically in this mock-only environment.
-FAKE_ID_TOKEN = (
-    "eyJhbGciOiJSUzI1NiIsImtpZCI6IkRFRVJGRS1ZVkEyNTZHX1JRXzAyNTcifQ."
-    "eyJpc3MiOiJrdWJlcm5ldGVzLmVzLmdvb2dsZS5jb20iLCJzdWIiOiIxMjM0NTY3ODkwIiw"
-    "iYXVkIjoiUGFzc3dvcmQxMjM0NTY3ODkwIiwiaWF0IjoxNzE2MjcwMDAwLCJleHAiOjE3MTcy"
-    "NzAwMDB9."
-    "dummy-signature"
-)
+from tests.fakes import _FakeProviderResponse
+from tests.support import ENDPOINT, FAKE_ID_TOKEN, VALID_RESULT
 
 
-class _Req(BaseModel):
-    prompt: str
-    targetModel: str
-    mode: str
+def _body(prompt: str = "Build a React todo app with a dark mode toggle.") -> dict[str, Any]:
+    return {"prompt": prompt, "targetModel": "chatgpt", "mode": "concise"}
 
 
-class _Res(BaseModel):
-    optimizedPrompt: str
-    changes: list[str]
-    preservedRequirements: list[str]
-    warnings: list[str]
-
-
-def _client() -> TestClient:
-    settings = Settings(
-        app_name="PromptWise API",
-        service_name="PromptWise",
-        version="1.0.0",
-        environment="test",
-        host="127.0.0.1",
-        port=8000,
-        allowed_origins=(),
-        allowed_origin_regex=None,
-        log_level="WARNING",
-        docs_enabled=True,
-    )
-    return TestClient(create_app(settings), raise_server_exceptions=False)
-
-
-def _valid_body() -> dict:
-    return {
-        "prompt": "Build a React Todo application with a dark mode toggle.",
-        "targetModel": "chatgpt",
-        "mode": "concise",
-    }
+def _auth(token: str = FAKE_ID_TOKEN) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
 
 
 # ---------------------------------------------------------------------------
-# Authentication: "Require a valid Firebase Bearer token"
+# Authentication
 # ---------------------------------------------------------------------------
 
 
-def test_valid_authentication_is_accepted(
+def test_valid_token_reaches_provider_and_returns_200(
     auth_client: TestClient,
+    provider_text: Any,
 ) -> None:
-    # The dependency is monkeypatched to return a valid user, so the request
-    # proceeds to body validation instead of a 401.
-    with patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    # Body validated, auth accepted: the remaining blocker is the mocked provider
-    # layer, which returns 503 in this mock-only environment.
+    with provider_text(VALID_RESULT):
+        response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["optimizedPrompt"] == VALID_RESULT["optimizedPrompt"]
+    assert body["changeSummary"] == VALID_RESULT["changes"]
+    assert body["preservedRequirements"] == VALID_RESULT["preservedRequirements"]
+    assert body["validationStatus"] == "passed"
+    assert body["validationIssues"] == []
 
 
-def test_missing_token_returns_401(auth_client: TestClient) -> None:
-    # No token at all; the route must reject it before the body is parsed.
-    # ``_resolve_current_user`` raises ``MissingTokenError`` when authorization
-    # is falsy, so the caller never reaches the body parser and the prompt is
-    # never parsed, read, or logged.
-    response = auth_client.post(
-        "/optimize",
-        json=_valid_body(),
+def test_token_metrics_are_present_and_labelled_as_estimates(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text(VALID_RESULT):
+        body = auth_client.post(ENDPOINT, json=_body(), headers=_auth()).json()
+
+    assert isinstance(body["originalTokenCount"], int)
+    assert isinstance(body["optimizedTokenCount"], int)
+    assert isinstance(body["tokensSaved"], int)
+    assert body["tokenCountMethod"] == "estimated"
+
+
+def test_token_metrics_match_the_returned_prompts(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    """The counts must describe the text that actually shipped."""
+    from app.services.tokens import count_tokens
+
+    prompt = "Build a React todo app with a dark mode toggle."
+    with provider_text(VALID_RESULT):
+        body = auth_client.post(ENDPOINT, json=_body(prompt), headers=_auth()).json()
+
+    assert body["originalTokenCount"] == count_tokens(prompt, "chatgpt").tokens  # type: ignore[union-attr]
+    assert body["optimizedTokenCount"] == count_tokens(  # type: ignore[union-attr]
+        body["optimizedPrompt"], "chatgpt"
+    ).tokens
+    assert body["tokensSaved"] == (
+        body["originalTokenCount"] - body["optimizedTokenCount"]
     )
+
+
+def test_growth_is_reported_honestly(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    """A rewrite longer than the original must show negative savings."""
+    prompt = "short"
+    longer = "a much longer rewritten prompt " * 20 + prompt
+    with provider_text({**VALID_RESULT, "optimizedPrompt": longer}):
+        body = auth_client.post(ENDPOINT, json=_body(prompt), headers=_auth()).json()
+
+    assert body["fallbackUsed"] is False
+    assert body["tokensSaved"] < 0
+    assert body["reductionPercent"] < 0
+
+
+def test_missing_authorization_returns_401(client: TestClient) -> None:
+    response = client.post(ENDPOINT, json=_body())
+
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
 
 
-def test_invalid_token_format_returns_401(auth_client: TestClient) -> None:
-    # A token whose scheme is not Bearer must be rejected before the body is
-    # parsed. ``_resolve_current_user`` raises ``InvalidTokenError`` for a
-    # non-Bearer scheme, so the body is never parsed.
-    response = auth_client.post(
-        "/optimize",
-        json=_valid_body(),
+def test_non_bearer_scheme_returns_401(client: TestClient) -> None:
+    response = client.post(
+        ENDPOINT,
+        json=_body(),
         headers={"Authorization": "Basic QWxhZGRpbjpPcGVuU2VzYW1l"},
     )
+
     assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
 
 
-def test_invalid_token_returns_401(auth_client: TestClient) -> None:
-    # A token in a valid Bearer format, but unverifiable, is rejected. The
-    # unverified token never reaches the provider.
-    from app.api.routes.optimize import InvalidTokenError, MissingTokenError
+def test_unverifiable_token_returns_401_without_leaking_it(client: TestClient) -> None:
+    from app.core.firebase import TokenValidationFailure
 
-    # The bearer token is present but fails verification. ``_resolve_current_user``
-    # calls the real ``get_current_user`` (monkeypatched to raise ``InvalidTokenError``),
-    # which is re-raised as a 401 by the dependency error mapping.
-    with patch(
-        "app.api.routes.optimize.get_current_user",
-        side_effect=InvalidTokenError,
-    ):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": "Bearer not-a-real-firebase-token"},
+    def _reject(_token: str) -> dict:
+        raise TokenValidationFailure("bad")
+
+    with pytest.MonkeyPatch.context() as patch_ctx:
+        patch_ctx.setattr("app.core.security.verify_id_token", _reject)
+        response = client.post(
+            ENDPOINT,
+            json=_body(),
+            headers=_auth("not-a-real-firebase-token"),
         )
-    # No valid token -> 401. The provider was never called; the prompt text
-    # was never logged.
+
     assert response.status_code == 401
     assert "not-a-real-firebase-token" not in response.text
 
 
-# ---------------------------------------------------------------------------
-# Request shape: "Empty prompt", "Maximum input length", "Invalid mode/model"
-# ---------------------------------------------------------------------------
+def test_firebase_unavailable_returns_503(client: TestClient) -> None:
+    from app.core.firebase import AuthUnavailableError
 
+    def _down(_token: str) -> dict:
+        raise AuthUnavailableError("down")
 
-def test_empty_prompt_returns_422(auth_client: TestClient) -> None:
-    print('=== test_empty_prompt_returns_422 ===')
-    with patch(
-        "app.api.routes.optimize.get_current_user",
-        return_value={"uid": "user-1"},
-    ):
-        response = auth_client.post(
-            "/optimize",
-            json={"prompt": "   ", "targetModel": "chatgpt", "mode": "clarify"},
-            headers={"Authorization": "Bearer valid-token"},
-        )
-    print('status:', response.status_code, 'body:', response.text)
-    assert response.status_code == 422
-    body = response.json()
-    assert body["error"]["code"] == "validation_error"
-    # The blank prompt must not reach the provider or appear in any log.
-    assert "   " not in response.text
+    with pytest.MonkeyPatch.context() as patch_ctx:
+        patch_ctx.setattr("app.core.security.verify_id_token", _down)
+        response = client.post(ENDPOINT, json=_body(), headers=_auth())
 
-
-def test_max_input_length_returns_422(auth_client: TestClient) -> None:
-    with patch(
-        "app.api.routes.optimize.get_current_user",
-        return_value={"uid": "user-1"},
-    ):
-        response = auth_client.post(
-            "/optimize",
-            json={"prompt": "x" * 5000, "targetModel": "chatgpt", "mode": "clarify"},
-            headers={"Authorization": "Bearer valid-token"},
-        )
-    assert response.status_code == 422
-    body = response.json()
-    assert body["error"]["code"] == "validation_error"
-
-
-def test_supported_target_models(auth_client: TestClient) -> None:
-    with patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        for model in ("chatgpt", "claude", "gemini", "generic"):
-            response = auth_client.post(
-                "/optimize",
-                json={"prompt": "hello", "targetModel": model, "mode": "clarify"},
-                headers={"Authorization": "Bearer valid-token"},
-            )
-            assert response.status_code == 422 or response.status_code == 503, (
-                f"model {model} failed: {response.status_code}"
-            )
-
-
-def test_supported_modes(auth_client: TestClient) -> None:
-    with patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        for mode in ("clarify", "concise", "structured"):
-            response = auth_client.post(
-                "/optimize",
-                json={"prompt": "hello", "targetModel": "chatgpt", "mode": mode},
-                headers={"Authorization": "Bearer valid-token"},
-            )
-            assert response.status_code == 422 or response.status_code == 503, (
-                f"mode {mode} failed: {response.status_code}"
-            )
-
-
-# ---------------------------------------------------------------------------
-# Provider semantics: timeout, rate limit, refusal, empty, malformed
-# ---------------------------------------------------------------------------
-
-
-def test_openai_timeout(auth_client: TestClient) -> None:
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        side_effect=TimeoutError("timed out"),
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
     assert response.status_code == 503
-    assert response.json()["error"]["code"] == "bad_gateway"
+    assert response.json()["error"]["code"] == "service_unavailable"
 
 
-def test_provider_rate_limit_error(auth_client: TestClient) -> None:
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        side_effect=OptimizationUnavailableError("rate limited"),
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "bad_gateway"
+def test_auth_me_returns_verified_uid(auth_client: TestClient) -> None:
+    response = auth_client.get("/v1/auth/me", headers=_auth())
 
-
-def test_invalid_structured_response(auth_client: TestClient) -> None:
-    # Provider returns an unparseable body. The endpoint must still return a
-    # clean result and never fabricate one from the raw text.
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        return_value={"garbage": "not a dict"},
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "bad_gateway"
-
-
-def test_empty_ai_response(auth_client: TestClient) -> None:
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        return_value={"optimizedPrompt": ""},
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "bad_gateway"
-
-
-def test_ai_refusal(auth_client: TestClient) -> None:
-    # The provider refuses. The endpoint returns a clean 503 and never echoes
-    # the refusal text in the message payload.
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        return_value={"optimizedPrompt": "I cannot do this."},
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    body = response.json()
-    assert body["error"]["code"] == "bad_gateway"
-    # The refusal text is never dropped into the response.
-    assert "I cannot do this" not in body.get("warnings", [])
-
-
-# ---------------------------------------------------------------------------
-# Privacy verification
-# ---------------------------------------------------------------------------
-
-
-def test_no_prompt_content_logging(auth_client: TestClient) -> None:
-    sensitive = "Do not log this prompt value"
-    with patch("app.services.optimization.OptimizationService.optimize", return_value={}), \
-         patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json={"prompt": sensitive, "targetModel": "chatgpt", "mode": "clarify"},
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    # The response must not contain the prompt content.
-    assert sensitive not in response.text
-    # The service must not retain the prompt in its object state.
-    assert sensitive not in str(OptimizationService())
-
-
-def test_no_prompt_persistence(auth_client: TestClient) -> None:
-    sensitive = "No persistence of this prompt"
-    with patch("app.services.optimization.OptimizationService.optimize", return_value={}), \
-         patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        auth_client.post(
-            "/optimize",
-            json={"prompt": sensitive, "targetModel": "chatgpt", "mode": "clarify"},
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-
-    # After the request returns, the service holds no trace of the prompt.
-    svc = build_optimization_service()
-    assert sensitive not in str(svc)
-
-
-def test_optimize_endpoint_requires_firebase_token(auth_client: TestClient) -> None:
-    # The spec: method requires a valid Firebase Bearer token. A request without
-    # one is rejected before the body is read.
-    with patch("app.api.routes.optimize.get_current_user", return_value=None):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-        )
-    assert response.status_code == 401
-    assert response.json()["error"]["code"] == "unauthorized"
-
-
-# ---------------------------------------------------------------------------
-# Regression: existing auth/health surface
-# ---------------------------------------------------------------------------
-
-
-def test_existing_authentication_regression_tests(auth_client: TestClient) -> None:
-    # The existing auth + health surface still functions alongside the new route.
-    assert auth_client.get("/health").status_code == 200
-    assert auth_client.get("/auth/me").status_code == 401
-
-
-def test_valid_optimization_request_pydantic(
-    auth_client: TestClient,
-) -> None:
-    # A provider that returns the exact Pydantic-validated structured result
-    # succeeds end-to-end.
-    payload = {
-        "optimizedPrompt": "Build a todo app with dark mode.",
-        "changes": ["Removed unnecessary wording", "Combined repeated instructions"],
-        "preservedRequirements": ["Dark mode toggle"],
-        "warnings": [],
-    }
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        return_value=payload,
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
     assert response.status_code == 200
-    body = response.json()
-    assert body["optimizedPrompt"] == "Build a todo app with dark mode."
-    assert body["changes"] == ["Removed unnecessary wording", "Combined repeated instructions"]
+    assert response.json() == {"authenticated": True, "uid": "user-1"}
 
 
-def test_optimize_privacy_covers_success_provider_and_validation_failures(
+def test_auth_me_requires_a_token(client: TestClient) -> None:
+    assert client.get("/v1/auth/me").status_code == 401
+
+
+def test_auth_me_never_returns_token_material(auth_client: TestClient) -> None:
+    body = auth_client.get("/v1/auth/me", headers=_auth()).json()
+
+    assert set(body) == {"authenticated", "uid"}
+    assert FAKE_ID_TOKEN not in str(body)
+
+
+# ---------------------------------------------------------------------------
+# Request validation
+# ---------------------------------------------------------------------------
+
+
+def test_blank_prompt_returns_422(auth_client: TestClient) -> None:
+    response = auth_client.post(ENDPOINT, json=_body("   "), headers=_auth())
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+@pytest.mark.parametrize("prompt", ["", "   "])
+def test_empty_prompt_never_echoes_the_submitted_text(
     auth_client: TestClient,
-    caplog,
+    prompt: str,
 ) -> None:
-    """Prompt text must never reach logs or error responses.
+    response = auth_client.post(ENDPOINT, json=_body(prompt), headers=_auth())
 
-    Covers the three outcomes the privacy rule cares about:
-    - success: the provider returned a clean optimized prompt;
-    - provider failure: the provider raised/unavailable (503);
-    - validation failure: the request body failed Pydantic validation (422).
-    """
-    prompt_text = "Hello, world. This is a secret prompt."
+    assert response.status_code == 422
+    assert response.json()["error"]["message"] == "Request validation failed."
 
-    def _post(provider_side_effect=None) -> "TestClientResponse":
-        body = {"prompt": prompt_text, "targetModel": "chatgpt", "mode": "clarify"}
-        if provider_side_effect is None:
-            with patch(
-                "app.services.optimization.OptimizationService.optimize",
-                return_value={"optimizedPrompt": "Optimized: " + prompt_text},
-            ), patch(
-                "app.api.routes.optimize.get_current_user",
-                return_value={"uid": "user-1"},
-            ):
-                return auth_client.post(
-                    "/optimize",
-                    json=body,
-                    headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
+
+def test_prompt_over_the_limit_returns_422(auth_client: TestClient) -> None:
+    response = auth_client.post(ENDPOINT, json=_body("x" * 4001), headers=_auth())
+
+    assert response.status_code == 422
+    assert "4000" in response.json()["error"]["message"]
+
+
+def test_prompt_at_the_limit_is_accepted(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text(VALID_RESULT):
+        response = auth_client.post(ENDPOINT, json=_body("x" * 4000), headers=_auth())
+
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("target", ["chatgpt", "claude", "gemini", "generic"])
+def test_every_supported_target_model_is_accepted(
+    auth_client: TestClient,
+    provider_text: Any,
+    target: str,
+) -> None:
+    with provider_text(VALID_RESULT):
+        response = auth_client.post(
+            ENDPOINT,
+            json={**_body(), "targetModel": target},
+            headers=_auth(),
+        )
+
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("target", ["claude", "gemini", "generic"])
+def test_non_chatgpt_targets_report_unavailable_tokens(
+    auth_client: TestClient,
+    provider_text: Any,
+    target: str,
+) -> None:
+    """No honest counter exists for these, so the numbers must be null, not guesses."""
+    with provider_text(VALID_RESULT):
+        body = auth_client.post(
+            ENDPOINT,
+            json={**_body(), "targetModel": target},
+            headers=_auth(),
+        ).json()
+
+    for key in ("originalTokenCount", "optimizedTokenCount", "tokensSaved", "reductionPercent"):
+        assert body[key] is None, key
+    assert body["tokenCountMethod"] is None
+    # The rewrite itself still happened and is still valid.
+    assert body["optimizedPrompt"] == VALID_RESULT["optimizedPrompt"]
+    assert body["fallbackUsed"] is False
+
+
+def test_chatgpt_still_gets_an_estimate(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text(VALID_RESULT):
+        body = auth_client.post(
+            ENDPOINT,
+            json={**_body(), "targetModel": "chatgpt"},
+            headers=_auth(),
+        ).json()
+
+    assert isinstance(body["originalTokenCount"], int)
+    assert isinstance(body["tokensSaved"], int)
+    assert body["tokenCountMethod"] == "estimated"
+
+
+@pytest.mark.parametrize("mode", ["clarify", "concise", "structured"])
+def test_every_supported_mode_is_accepted(
+    auth_client: TestClient,
+    provider_text: Any,
+    mode: str,
+) -> None:
+    with provider_text(VALID_RESULT):
+        response = auth_client.post(
+            ENDPOINT,
+            json={**_body(), "mode": mode},
+            headers=_auth(),
+        )
+
+    assert response.status_code == 200, response.text
+
+
+def test_unsupported_model_returns_422(auth_client: TestClient) -> None:
+    response = auth_client.post(
+        ENDPOINT,
+        json={**_body(), "targetModel": "gpt-9"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 422
+
+
+def test_unsupported_mode_returns_422(auth_client: TestClient) -> None:
+    response = auth_client.post(
+        ENDPOINT,
+        json={**_body(), "mode": "aggressive"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 422
+
+
+def test_unknown_field_is_rejected(auth_client: TestClient) -> None:
+    response = auth_client.post(
+        ENDPOINT,
+        json={**_body(), "userId": "someone-else"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 422
+
+
+def test_malformed_json_returns_422(auth_client: TestClient) -> None:
+    response = auth_client.post(
+        ENDPOINT,
+        content="not-json",
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Provider failure modes
+# ---------------------------------------------------------------------------
+
+
+def test_provider_returns_non_json_returns_503(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text("I cannot do this."):
+        response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "service_unavailable"
+
+
+def test_provider_returns_empty_output_returns_503(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text(""):
+        response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 503
+
+
+def test_provider_returns_json_array_returns_503(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text("[1, 2, 3]"):
+        response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 503
+
+
+def test_provider_returns_blank_optimized_prompt_returns_503(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text({**VALID_RESULT, "optimizedPrompt": "   "}):
+        response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 503
+
+
+def test_provider_transport_error_returns_503(auth_client: TestClient) -> None:
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise TimeoutError("timed out")
+
+    with pytest.MonkeyPatch.context() as patch_ctx:
+        patch_ctx.setattr("app.services.optimization._OpenAIService._create_response", _boom)
+        response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "service_unavailable"
+
+
+def test_missing_api_key_returns_503_without_calling_provider(
+    auth_client: TestClient,
+) -> None:
+    # The test settings carry no key, so the lazily built client refuses.
+    response = auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert response.status_code == 503
+    assert response.json()["error"]["message"] == "The OpenAI provider is not configured."
+
+
+def test_oversized_body_is_rejected_before_it_is_parsed(
+    auth_client: TestClient,
+) -> None:
+    """A multi-megabyte body must not be buffered, parsed, or sent to the provider."""
+    from app.api.routes.optimize import MAX_REQUEST_BODY_BYTES
+
+    response = auth_client.post(
+        ENDPOINT,
+        # Deliberately not valid JSON: the size guard must fire before parsing.
+        content=b"x" * (MAX_REQUEST_BODY_BYTES + 1),
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+    body = response.json()
+    assert body["error"]["code"] == "payload_too_large"
+    assert "byte limit" in body["error"]["message"]
+
+
+def test_oversized_body_does_not_need_a_valid_token(auth_client: TestClient) -> None:
+    """The size guard runs before authentication, so it must not leak auth state."""
+    from app.api.routes.optimize import MAX_REQUEST_BODY_BYTES
+
+    response = auth_client.post(
+        ENDPOINT,
+        content=b"x" * (MAX_REQUEST_BODY_BYTES + 1),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+
+
+def test_a_normal_sized_body_is_not_rejected_by_the_size_guard(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text(VALID_RESULT):
+        response = auth_client.post(ENDPOINT, json=_body("x" * 4000), headers=_auth())
+
+    assert response.status_code == 200
+
+
+def test_other_routes_are_not_affected_by_the_size_guard(client: TestClient) -> None:
+    assert client.get("/health").status_code == 200
+
+
+def test_provider_payload_caps_output_tokens(
+    auth_client: TestClient,
+) -> None:
+    """A hard output ceiling is what stops one request from running up a bill."""
+    captured: dict[str, Any] = {}
+
+    def _capture(_self: Any, payload: dict[str, Any]) -> Any:
+        captured.update(payload)
+        return _FakeProviderResponse(json.dumps(VALID_RESULT))
+
+    with pytest.MonkeyPatch.context() as patch_ctx:
+        patch_ctx.setattr(
+            "app.services.optimization._OpenAIService._create_response",
+            _capture,
+        )
+        auth_client.post(ENDPOINT, json=_body(), headers=_auth())
+
+    assert captured["max_output_tokens"] == 2000
+    assert captured["store"] is False
+
+
+# ---------------------------------------------------------------------------
+# Result shaping
+# ---------------------------------------------------------------------------
+
+
+def test_provider_warnings_become_validation_issues(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text({**VALID_RESULT, "warnings": ["A URL was reformatted."]}):
+        body = auth_client.post(ENDPOINT, json=_body(), headers=_auth()).json()
+
+    assert body["validationStatus"] == "warnings"
+    assert body["validationIssues"] == ["A URL was reformatted."]
+
+
+def test_duplicate_and_blank_provider_items_are_dropped(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    with provider_text(
+        {
+            **VALID_RESULT,
+            "changes": ["Tightened wording.", " Tightened wording. ", "", "   "],
+            "preservedRequirements": ["Dark mode toggle", "Dark mode toggle"],
+        }
+    ):
+        body = auth_client.post(ENDPOINT, json=_body(), headers=_auth()).json()
+
+    assert body["changeSummary"] == ["Tightened wording."]
+    assert body["preservedRequirements"] == ["Dark mode toggle"]
+
+
+def test_control_characters_are_stripped_from_output(
+    auth_client: TestClient,
+    provider_text: Any,
+) -> None:
+    prompt = "Build a todo app."
+    with provider_text({**VALID_RESULT, "optimizedPrompt": "Build a todo app.\x00 Done\x07."}):
+        body = auth_client.post(ENDPOINT, json=_body(prompt), headers=_auth()).json()
+
+    assert body["optimizedPrompt"] == "Build a todo app. Done."
+
+
+def test_output_over_the_cap_is_shortened_and_flagged(
+    settings: Any,
+    provider_text: Any,
+) -> None:
+    tiny = replace(settings, max_output_chars=20)
+
+    with TestClient(create_app(tiny)) as capped:
+        with provider_text({**VALID_RESULT, "optimizedPrompt": "y" * 100}):
+            with pytest.MonkeyPatch.context() as patch_ctx:
+                patch_ctx.setattr(
+                    "app.core.security.verify_id_token",
+                    lambda _token: {"uid": "user-1"},
                 )
-        with patch(
-            "app.services.optimization.OptimizationService.optimize",
-            side_effect=provider_side_effect,
-        ), patch(
-            "app.api.routes.optimize.get_current_user",
-            return_value={"uid": "user-1"},
-        ):
-            return auth_client.post(
-                "/optimize",
-                json=body,
-                headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-            )
+                body = capped.post(ENDPOINT, json=_body("y" * 10), headers=_auth()).json()
 
-    # 1) Success outcome.
-    response = _post()
-    assert response.status_code == 200
-    assert prompt_text not in caplog.text  # success must not touch logs
-
-    # 2) Provider failure outcome (503).
-    response = _post(provider_side_effect=OptimizationUnavailableError("boom"))
-    assert response.status_code == 503
-    assert prompt_text not in caplog.text
-    assert prompt_text not in response.text
-
-    # 3) Validation failure outcome (422): the body never reaches the provider
-    # or the response. Auth is monkeypatched here so the 422 branch of the
-    # body parser is exercised without a real token.
-    with patch(
-        "app.api.routes.optimize.get_current_user",
-        return_value={"uid": "user-1"},
-    ):
-        response = auth_client.post(
-            "/optimize",
-            content="not-json",
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 422
-    assert prompt_text not in caplog.text
-    assert prompt_text not in response.text
+    assert len(body["optimizedPrompt"]) == 20
+    assert body["validationStatus"] == "warnings"
+    assert any("output limit" in issue for issue in body["validationIssues"])
 
 
-def test_invalid_structured_response_is_not_wrapped_in_fake_result(
-    auth_client: TestClient,
+def test_counts_describe_the_shortened_prompt_not_the_long_one(
+    settings: Any,
+    provider_text: Any,
 ) -> None:
-    # Malformed provider output must never be turned into a fabricated result.
-    with patch(
-        "app.services.optimization.OptimizationService.optimize",
-        return_value=None,
-    ), patch("app.api.routes.optimize.get_current_user", return_value={"uid": "user-1"}):
-        response = auth_client.post(
-            "/optimize",
-            json=_valid_body(),
-            headers={"Authorization": f"Bearer {FAKE_ID_TOKEN}"},
-        )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "bad_gateway"
+    from app.services.tokens import count_tokens
+
+    tiny = replace(settings, max_output_chars=20)
+
+    with TestClient(create_app(tiny)) as capped:
+        with provider_text({**VALID_RESULT, "optimizedPrompt": "y" * 100}):
+            with pytest.MonkeyPatch.context() as patch_ctx:
+                patch_ctx.setattr(
+                    "app.core.security.verify_id_token",
+                    lambda _token: {"uid": "user-1"},
+                )
+                body = capped.post(ENDPOINT, json=_body("y" * 10), headers=_auth()).json()
+
+    assert body["optimizedTokenCount"] == count_tokens(body["optimizedPrompt"], "chatgpt").tokens  # type: ignore[union-attr]
+
+
+def test_an_unchanged_prompt_reports_zero_savings() -> None:
+    """Returning the original is allowed; it must not be reported as a saving."""
+    prompt = "Explain X in one sentence."
+    service = build_optimization_service()
+    request = OptimizationRequest(prompt=prompt, targetModel="chatgpt", mode="concise")
+
+    result = service._shape({**VALID_RESULT, "optimizedPrompt": prompt}, request)
+
+    assert result.tokensSaved == 0
+    assert result.reductionPercent == 0.0
+    assert result.tokenCountMethod == "estimated"
+
+
+def test_an_unchanged_prompt_has_no_saving_for_a_non_chatgpt_target() -> None:
+    """Nothing changed, and there is no counter, so every number stays absent."""
+    prompt = "Explain X in one sentence."
+    service = build_optimization_service()
+    request = OptimizationRequest(prompt=prompt, targetModel="claude", mode="concise")
+
+    result = service._shape({**VALID_RESULT, "optimizedPrompt": prompt}, request)
+
+    assert result.tokensSaved is None
+    assert result.reductionPercent is None
+    assert result.tokenCountMethod is None

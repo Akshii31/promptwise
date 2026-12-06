@@ -66,9 +66,23 @@ describe('ResultsView', () => {
 
     expect(screen.getAllByText('Unavailable')).toHaveLength(4);
     expect(
-      screen.getByText('Unavailable until the optimization service is connected.'),
+      screen.getByText(
+        'Unavailable: there is no reliable counter for this target model, so no figure is shown.',
+      ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/\d+%/)).not.toBeInTheDocument();
+  });
+
+  it('explains that a non-ChatGPT target has no honest token count', () => {
+    renderResults({
+      originalTokenCount: null,
+      optimizedTokenCount: null,
+      tokensSaved: null,
+      reductionPercent: null,
+      tokenCountMethod: null,
+    });
+
+    expect(screen.getByText(/no reliable counter for this target model/)).toBeInTheDocument();
   });
 
   it('marks estimated token counts as estimates', () => {
@@ -134,5 +148,68 @@ describe('ResultsView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Optimize another prompt' }));
 
     expect(onOptimizeAnother).toHaveBeenCalledTimes(1);
+  });
+
+  // A fallback is the service admitting it could not safely rewrite anything. Showing
+  // it as an ordinary result would claim a saving that never happened.
+  describe('when the service fell back to the original prompt', () => {
+    it('says no safe rewrite was found, and that nothing was saved', () => {
+      renderResults({ fallbackUsed: true, tokensSaved: 0 });
+
+      expect(screen.getByText('No safe rewrite was found')).toBeInTheDocument();
+      expect(screen.getByText(/Nothing was saved\./)).toBeInTheDocument();
+      expect(screen.getByText(/shown unchanged so nothing is lost/)).toBeInTheDocument();
+    });
+
+    it('retitles the result as the original rather than an optimized prompt', () => {
+      renderResults({ fallbackUsed: true });
+
+      expect(
+        screen.getByRole('heading', { name: 'Your original prompt' }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('heading', { name: 'Optimized prompt' }),
+      ).not.toBeInTheDocument();
+    });
+
+    it('shows the unchanged prompt in the copy panel', () => {
+      renderResults({
+        fallbackUsed: true,
+        optimizedPrompt: 'Deploy to https://api.example.com and set retries to 5.',
+      });
+
+      expect(
+        screen.getByRole('heading', { name: 'Prompt you will use (unchanged)' }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Deploy to https://api.example.com and set retries to 5.'),
+      ).toBeInTheDocument();
+    });
+
+    it('reports zero saved instead of a fabricated reduction', () => {
+      renderResults({
+        fallbackUsed: true,
+        tokensSaved: 0,
+        reductionPercent: 0,
+        originalTokenCount: null,
+        optimizedTokenCount: null,
+      });
+
+      // "Saved" and "Reduction" are real zeroes, not a positive number.
+      expect(screen.getByText('0%')).toBeInTheDocument();
+      const saved = screen.getByText('Saved').parentElement;
+      expect(saved).toHaveTextContent('0');
+      expect(saved).not.toHaveTextContent('%');
+    });
+
+    it('still lets the user copy the prompt', () => {
+      const writeText = vi.fn(async () => undefined);
+      mockClipboard(writeText);
+      renderResults({ fallbackUsed: true, optimizedPrompt: 'Keep this exactly as is.' });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Copy optimized prompt' }));
+
+      expect(writeText).toHaveBeenCalledWith('Keep this exactly as is.');
+    });
   });
 });

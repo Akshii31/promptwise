@@ -135,6 +135,19 @@ def _read_bool(name: str, default: bool) -> bool:
     raise ConfigurationError(f"{name} must be a boolean, got '{raw}'.")
 
 
+def _read_choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    """An environment value restricted to a fixed set of strings."""
+    raw = _read_env(name)
+    if raw is None:
+        return default
+    value = raw.lower()
+    if value not in allowed:
+        raise ConfigurationError(
+            f"{name} must be one of: {', '.join(allowed)}; got '{raw}'."
+        )
+    return value
+
+
 def _read_log_level() -> str:
     raw = _read_env("LOG_LEVEL") or "INFO"
     value = raw.upper()
@@ -161,8 +174,24 @@ class Settings:
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_timeout_seconds: int = 30
+    openai_max_output_tokens: int = 2000
     max_input_chars: int = 4000
-    max_optimized_chars: int = 40000
+    max_output_chars: int = 40000
+    # Rate limits. Per-user is the one that protects the paid provider call; per-IP
+    # stops an unauthenticated flood before authentication runs. Setting either limit
+    # to 0 disables that check.
+    rate_limit_per_user: int = 20
+    rate_limit_per_user_window: int = 60
+    rate_limit_per_ip: int = 60
+    rate_limit_per_ip_window: int = 60
+    # Monthly quota. Separate from the rate limit: the rate limit stops a burst, the
+    # quota stops a slow drip from becoming a large bill. 0 disables the check.
+    quota_backend: str = "memory"
+    quota_monthly_limit: int = 1000
+    # Service-wide ceiling across every user for the period. This caps the total bill
+    # even if individual allowances would permit more. 0 disables the global cap.
+    quota_global_monthly_limit: int = 0
+    quota_db_path: str = "quota.db"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -183,7 +212,19 @@ class Settings:
             openai_api_key=_read_env("OPENAI_API_KEY") or "",
             openai_model=_read_env("OPENAI_MODEL") or "gpt-4o-mini",
             openai_timeout_seconds=_read_int("OPENAI_TIMEOUT_SECONDS", 30, 1, 300),
+            openai_max_output_tokens=_read_int("OPENAI_MAX_OUTPUT_TOKENS", 2000, 1, 100000),
             max_input_chars=_read_int("MAX_INPUT_CHARS", 4000, 1, 100000),
+            max_output_chars=_read_int("MAX_OUTPUT_CHARS", 40000, 1, 200000),
+            rate_limit_per_user=_read_int("RATE_LIMIT_PER_USER", 20, 0, 100000),
+            rate_limit_per_user_window=_read_int("RATE_LIMIT_PER_USER_WINDOW", 60, 1, 86400),
+            rate_limit_per_ip=_read_int("RATE_LIMIT_PER_IP", 60, 0, 100000),
+            rate_limit_per_ip_window=_read_int("RATE_LIMIT_PER_IP_WINDOW", 60, 1, 86400),
+            quota_backend=_read_choice("QUOTA_BACKEND", "memory", ("memory", "sqlite")),
+            quota_monthly_limit=_read_int("QUOTA_MONTHLY_LIMIT", 1000, 0, 10_000_000),
+            quota_global_monthly_limit=_read_int(
+                "QUOTA_GLOBAL_MONTHLY_LIMIT", 0, 0, 100_000_000
+            ),
+            quota_db_path=_read_env("QUOTA_DB_PATH") or "quota.db",
         )
 
 
@@ -194,13 +235,13 @@ def get_settings() -> Settings:
 
 
 def validate_provider_config(settings: Settings) -> None:
-    """Fail fast at startup when the optimization provider is unusable.
+    """Check the optimization provider is usable at startup.
 
-    The optimizer is backend-only and must keep its credentials out of the
-    browser. A missing API key is a deploy-time error, not a per-request
-    failure.
-"""
-    if settings.environment == "test":
+    The provider key lives on the backend only, never in the browser. In
+    production a missing key is a deploy-time error; in development and test it
+    stays a warning so the UI can be exercised without a paid key.
+    """
+    if settings.environment in {"test", "development"}:
         return
     if not settings.openai_api_key:
         raise ConfigurationError(

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { BrandMark } from './BrandMark';
+import { SponsoredCard } from './SponsoredCard';
 
 type AppShellProps = {
   children: ReactNode;
@@ -42,6 +43,12 @@ export function AppShell({ children, surface = 'popup' }: AppShellProps) {
         <p className="text-[11px] leading-relaxed text-ink-muted">
           PromptWise never stores your prompts.
         </p>
+        {/*
+          One labelled, dismissible placement in the roomier surface only. The popup is
+          too small for an ad without crowding the editor. Nothing renders unless a
+          partner is configured for the build.
+        */}
+        {!isPopup ? <SponsoredCard /> : null}
       </footer>
     </div>
   );

@@ -22,13 +22,19 @@ export interface FirebaseExtensionConfig {
     googleOAuthClientId: string;
 }
 
-/** Sensible non-secret defaults to keep local builds green without config. */
-export const FIREBASE_EXTENSION_CONFIG_DEFAULTS: FirebaseExtensionConfig = {
-    apiKey: "AIzaSyD-empty-firebase-api-key",
-    authDomain: "promptwise-dev.firebaseapp.com",
-    projectId: "promptwise-dev",
-    appId: "100000000000000000000",
-    googleOAuthClientId: "999999999999999999999",
+/**
+ * Empty configuration, used only as the shape for a build with no `.env` values.
+ *
+ * There are deliberately no placeholder defaults: a fake API key would make
+ * `isFirebaseConfigured` return true and ship a sign-in button that could never work.
+ * An unconfigured build must be detectable, so every field starts empty.
+ */
+export const EMPTY_FIREBASE_CONFIG: FirebaseExtensionConfig = {
+    apiKey: "",
+    authDomain: "",
+    projectId: "",
+    appId: "",
+    googleOAuthClientId: "",
 };
 
 export function isFirebaseConfigured(config: FirebaseExtensionConfig): boolean {

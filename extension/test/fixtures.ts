@@ -14,6 +14,8 @@ export function makeOptimizationResult(
     validationStatus: 'passed',
     validationIssues: [],
     changeSummary: ['Removed duplicated instructions.'],
+    preservedRequirements: ['Keep the five-bullet output format.'],
+    fallbackUsed: false,
     ...overrides,
   };
 }

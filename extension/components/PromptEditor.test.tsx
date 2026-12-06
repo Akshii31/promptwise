@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { PromptEditor } from '@/components/PromptEditor';
+import { PROMPT_MAX_CHARS } from '@/lib/prompt';
 
 type HarnessProps = {
   initialValue?: string;
@@ -37,10 +38,12 @@ describe('PromptEditor', () => {
     render(<EditorHarness />);
 
     const textarea = screen.getByLabelText('Your prompt');
-    expect(screen.getByText('0 / 8,000')).toBeInTheDocument();
+    expect(screen.getByText(`0 / ${PROMPT_MAX_CHARS.toLocaleString('en-US')}`)).toBeInTheDocument();
 
     await user.type(textarea, 'Write a haiku');
-    expect(screen.getByText('13 / 8,000')).toBeInTheDocument();
+    expect(
+      screen.getByText(`13 / ${PROMPT_MAX_CHARS.toLocaleString('en-US')}`),
+    ).toBeInTheDocument();
   });
 
   it('clamps input to the configured limit', () => {

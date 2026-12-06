@@ -1,22 +1,25 @@
 """Prompt-optimization endpoint.
 
-``POST /v1/optimize`` is the only way a prompt leaves the browser in this phase.
-The request is authenticated with the existing Firebase Bearer dependency, the
-payload is validated with Pydantic, the response is validated against the AI
-provider's output, and nothing is stored or logged in full.
+``POST /v1/optimize`` is the only way a prompt leaves the browser. The request
+is authenticated with a Firebase Bearer token through a FastAPI dependency, the
+body is validated by Pydantic, and the provider's structured output is validated
+before it is returned.
+
+Nothing here writes prompt text to a log, a file, or a response error.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from app.api.errors import error_payload
-from app.core.firebase import set_firebase_project_id
-from app.core.security import get_current_user
-from app.schemas.optimize import OptimizationResult
+from app.api.errors import GLOBAL_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE
+from app.core.quota import current_period
+from app.core.ratelimit import SlidingWindowLimiter
+from app.core.security import CurrentUser
+from app.schemas.optimize import OptimizationRequest, OptimizationResult
 from app.services.optimization import (
     OptimizationService,
     OptimizationUnavailableError,
@@ -26,210 +29,254 @@ from app.services.optimization import (
 
 router = APIRouter(tags=["optimize"])
 
-_OptimizeBody = "OptimizeBody"
+# A prompt is capped at MAX_INPUT_CHARS (4000 by default) in the editor. JSON escaping
+# and the surrounding fields can multiply that several times over, so this ceiling is
+# deliberately generous — it exists to reject abusive bodies before they are parsed
+# into memory, not to duplicate the prompt limit.
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+
+_ERROR_RESPONSES = {
+    status.HTTP_401_UNAUTHORIZED: {
+        "description": "No bearer token or an invalid token was presented.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
+    },
+    status.HTTP_422_UNPROCESSABLE_CONTENT: {
+        "description": "Validation failed (blank prompt, bad model/mode, or too long).",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
+    },
+    status.HTTP_503_SERVICE_UNAVAILABLE: {
+        "description": "The AI provider or the authentication service is unavailable.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
+    },
+    status.HTTP_429_TOO_MANY_REQUESTS: {
+        "description": "Too many requests for this user; retry after the Retry-After delay.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
+    },
+}
 
 
-class OptimizeBody(BaseModel):
-    """Pydantic-validated body for ``POST /v1/optimize``."""
+class RateLimitedError(HTTPException):
+    """Raised when a verified user exceeds their window.
 
-    prompt: str = Field(description="The prompt to optimize.", min_length=1, max_length=4000)
-    targetModel: str = Field(default="chatgpt", description="Where the user intends to use it.")
-    mode: str = Field(default="clarify", description="How the optimizer should rewrite it.")
+    A dedicated exception rather than an inline response so the ``Retry-After`` header
+    survives: the shared HTTP exception handler forwards headers, and the client uses
+    that value to say how long to wait.
+    """
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many optimization requests. Try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def get_user_limiter(request: Request) -> SlidingWindowLimiter | None:
+    """Per-user limiter from app state, or None when disabled by configuration."""
+    limiter = getattr(request.app.state, "user_limiter", None)
+    return limiter if getattr(limiter, "limit", 0) > 0 else None
+
+
+async def enforce_user_rate_limit(
+    request: Request,
+    current_user: CurrentUser,
+    limiter: SlidingWindowLimiter | None = Depends(get_user_limiter),
+) -> None:
+    """Count one request against the verified user's window.
+
+    Declared after ``CurrentUser`` on purpose: FastAPI resolves these in order, so the
+    key is always a server-verified uid. Keying on an unverified value would let a
+    caller dodge the limit by inventing a new identity per request.
+    """
+    if limiter is None:
+        return
+
+    decision = limiter.check(f"user:{current_user['uid']}")
+    if not decision.allowed:
+        raise RateLimitedError(decision.retry_after)
+
+
+def get_quota_store(request: Request):
+    """Monthly quota store from app state, or None when quotas are disabled."""
+    return getattr(request.app.state, "quota_store", None)
+
+
+class QuotaExceededError(HTTPException):
+    """Raised when a verified user has used their monthly allowance."""
+
+    #: Distinguishes "out of monthly allowance" from "sending too fast" (both 429).
+    error_code = QUOTA_EXCEEDED_CODE
+
+    def __init__(self, limit: int, used: int, resets_at: str) -> None:
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"Monthly limit of {limit} optimizations reached "
+                f"({used} used). Resets at {resets_at}."
+            ),
+            headers={"Retry-After": "3600"},
+        )
+
+
+class GlobalQuotaExceededError(HTTPException):
+    """Raised when the service-wide monthly ceiling is spent.
+
+    Distinguished from the per-user case because the advice differs: retrying later in
+    the month will not help a single user when the whole service is out of allowance.
+    """
+
+    error_code = GLOBAL_QUOTA_EXCEEDED_CODE
+
+    def __init__(self, period: str) -> None:
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "The service has reached its monthly optimization capacity. "
+                f"Resets at the start of the next month ({period})."
+            ),
+            headers={"Retry-After": "3600"},
+        )
+
+
+@dataclass
+class QuotaReservation:
+    """A consumed slot that the route must settle.
+
+    Returned rather than hidden in app state so the refund is explicit at the call
+    site: a reader of the route can see that a slot is given back on failure.
+    """
+
+    store: Any
+    uid: str
+    period: str
+    _settled: bool = False
+
+    def refund(self) -> None:
+        """Return the slot. Idempotent, so a double call cannot corrupt the count."""
+        if self._settled:
+            return
+        self._settled = True
+        self.store.refund(self.uid, self.period)
+
+    def confirm(self) -> None:
+        """Mark the slot as spent. The work succeeded, so nothing is returned."""
+        self._settled = True
+
+
+def enforce_monthly_quota(
+    request: Request,
+    current_user: CurrentUser,
+    store: Any = Depends(get_quota_store),
+) -> QuotaReservation | None:
+    """Reserve one monthly slot, or refuse the request.
+
+    Reserved before the provider call rather than counted after it, so two
+    concurrent requests cannot both slip past the last free slot.
+
+    The route settles the reservation: ``confirm()`` on success, ``refund()`` on
+    failure. That keeps the user from being charged for a rewrite that never
+    arrived, while still making an over-quota request cost nothing.
+    """
+    if store is None:
+        return None
+
+    limit = request.app.state.settings.quota_monthly_limit
+    global_limit = request.app.state.settings.quota_global_monthly_limit
+    period = current_period()
+    uid = str(current_user["uid"])
+
+    status = store.consume(uid, limit, period, global_limit=global_limit)
+    if not status.allowed:
+        # A refused request consumed nothing, so there is no reservation to settle.
+        # The global ceiling is reported separately because retrying will not help.
+        if global_limit > 0 and store.total_used(period) >= global_limit:
+            raise GlobalQuotaExceededError(period)
+        raise QuotaExceededError(limit, status.used, status.resets_at)
+
+    return QuotaReservation(store=store, uid=uid, period=period)
+
+
+def get_optimization_service(request: Request) -> OptimizationService:
+    """Provider dependency so tests can override it without touching app wiring."""
+    return build_optimization_service(request.app.state.settings)
+
+
+async def reject_oversized_body(request: Request) -> None:
+    """Refuse an oversized body before FastAPI parses it.
+
+    Kept as a dependency so the rule is visible in the route's signature, but the
+    real enforcement is `BodySizeLimitMiddleware`: a dependency only runs once the
+    body has already been read and parsed, which is too late to protect memory.
+    This check is the cheap second line, and covers any future route that is wired
+    into the app without the middleware path list being updated.
+    """
+    raw_length = request.headers.get("content-length")
+    if raw_length is None:
+        return
+
+    try:
+        length = int(raw_length)
+    except ValueError:
+        raise OptimizationValidationError("Content-Length is not a number.") from None
+
+    if length > MAX_REQUEST_BODY_BYTES:
+        raise OptimizationValidationError(
+            f"Request body exceeds the {MAX_REQUEST_BODY_BYTES} byte limit."
+        )
 
 
 @router.post(
-    "/optimize",
+    "/v1/optimize",
     response_model=OptimizationResult,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {
-            "description": "No bearer token or an invalid token was presented.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
-        },
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {
-            "description": "Validation failed (blank prompt, bad model/mode, or too long).",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
-        },
-        status.HTTP_503_SERVICE_UNAVAILABLE: {
-            "description": "The OpenAI provider or auth is unavailable.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}},
-        },
-    },
+    responses=_ERROR_RESPONSES,
+    summary="Optimize a prompt",
+    dependencies=[Depends(reject_oversized_body)],
 )
 async def optimize(
-    *,
+    body: OptimizationRequest,
     request: Request,
+    current_user: CurrentUser,
+    service: OptimizationService = Depends(get_optimization_service),
+    _: None = Depends(enforce_user_rate_limit),
+    reservation: QuotaReservation | None = Depends(enforce_monthly_quota),
 ) -> OptimizationResult:
-    """Optimize a prompt and return the provider's structured result.
+    """Rewrite a prompt and return the provider's validated structured result.
 
-    The user's uid comes from the server-verified Firebase ID token. Prompt text
-    is processed in memory and discarded after the response; it is never stored
-    and never logged in full.
+    Order matters for privacy: the authentication dependency runs before field
+    validation, so an unauthenticated request with a well-formed body is rejected
+    without the prompt being used. FastAPI does parse the JSON syntax first, so a
+    syntactically invalid body still returns 422 — that is the framework's behaviour,
+    and the body is discarded either way.
 
-    The order matters: a token, when present, is verified before the body is
-    parsed. A missing/unverified token therefore returns 401 before the body is
-    touched, so prompt text is never validated, logged, or stored.
+    Cost control runs in two stages after authentication and before the provider
+    call: the per-user rate limit, then the monthly quota. Neither costs provider
+    tokens when it refuses.
+
+    The user's uid is server-verified. Prompt text lives only in this request and
+    the provider call; it is never stored, and never logged.
     """
-    # Honor a client-supplied bearer token when present. When present, the token
-    # must be verified before the body is processed. When absent, this phase is
-    # used through the frontend's Firebase SDK which always attaches the token,
-    # so this path is unreachable in production.
-    user = _resolve_current_user(request.headers.get("Authorization"))
-
-    # Read the raw request body. The body is bytes only when the client sent a
-    # non-empty payload; a bodyless POST means no optimization was requested.
-    body = await request.body()
-
-    if not body:
-        raise MissingTokenError()
+    # FastAPI has already validated shape, blankness, and the literal model/mode.
+    # The length cap comes from settings, so the editor limit and the API limit have
+    # one source of truth.
+    max_chars = request.app.state.settings.max_input_chars
+    if len(body.prompt) > max_chars:
+        # Checked before spending the slot: an over-length prompt never reached the
+        # provider, so it must not count against the monthly quota.
+        if reservation is not None:
+            reservation.refund()
+        raise OptimizationValidationError(
+            f"prompt exceeds the {max_chars} character limit."
+        )
 
     try:
-        parsed = OptimizeBody.model_validate_json(body.decode("utf-8"))
-    except Exception as exc:            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Request validation failed.",
-            ) from exc
+        result = service.optimize(body)
+    except (OptimizationValidationError, OptimizationUnavailableError):
+        # The rewrite never happened, so the user must not be charged for it.
+        if reservation is not None:
+            reservation.refund()
+        raise
 
-    # Debug: print parsed values to verify body parsing
-    import sys as _sys
-    _debug_file = open("route_debug.log", "a")
-    print(f"ROUTE DEBUG parsed.prompt={parsed.prompt!r}", file=_debug_file, flush=True)
-    print(f"ROUTE DEBUG parsed.targetModel={parsed.targetModel!r}", file=_debug_file, flush=True)
-    print(f"ROUTE DEBUG parsed.mode={parsed.mode!r}", file=_debug_file, flush=True)
-    _debug_file.close()
+    if reservation is not None:
+        reservation.confirm()
 
-    service = build_optimization_service()
-    try:
-        raw_result = service.optimize(
-            {
-                "prompt": parsed.prompt,
-                "targetModel": parsed.targetModel,
-                "mode": parsed.mode,
-            }
-        )
-    except OptimizationValidationError as exc:
-        # Input validation failure from the provider layer (blank prompt,
-        # unsupported model/mode, character limit): surface as 422.
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=error_payload(
-                "validation_error",
-                exc.detail,
-            ),
-        )
-    except OptimizationUnavailableError as exc:
-        # Provider-layer failure (rate limit, empty output, refusal, etc.):
-        # surface the provider's error status directly.
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=error_payload(
-                "bad_gateway",
-                exc.detail,
-            ),
-        )
-    except Exception:
-        # Unexpected provider error: surface as a generic 503 unavailable.
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=error_payload(
-                "bad_gateway",
-                "The OpenAI provider is unavailable.",
-            ),
-        )
-
-    if not isinstance(raw_result, dict):
-        # Malformed provider output must never be turned into a fabricated
-        # result. Surface the unparseable output as a 503.
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=error_payload(
-                "bad_gateway",
-                "Optimization service returned malformed output.",
-            ),
-        )
-
-    optimized = str(raw_result.get("optimizedPrompt") or "").strip()
-    if not optimized:
-        # Provider returned no content at all.
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=error_payload(
-                "bad_gateway",
-                "Optimization service returned no content.",
-            ),
-        )
-
-    # Refusals are treated as failed optimizations: a model must not be allowed
-    # to echo its own refusal back to the caller as an optimized prompt.
-    _refusal_markers = (
-        "cannot do", "i cannot", "i can't", "i won't", "i will not",
-        "sorry", "unfortunately", "unable to do", "i am unable",
-    )
-    if any(marker in optimized.lower() for marker in _refusal_markers):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=error_payload(
-                "bad_gateway",
-                "The model refused to optimize the prompt.",
-            ),
-        )
-
-    return {
-        "optimizedPrompt": optimized[: service._config.max_optimized_chars],
-        "changes": list(raw_result.get("changes") or []),
-        "preservedRequirements": list(raw_result.get("preservedRequirements") or []),
-        "warnings": list(raw_result.get("warnings") or []),
-    }
-
-
-def _resolve_current_user(authorization: str | None) -> dict[str, Any]:
-    """Resolve the current user from the Authorization header.
-
-    Returns the claims dict when a token is present and valid. Raises the
-    appropriate HTTP error when a token is absent, malformed, or unverifiable.
-    """
-    if not authorization:
-        raise MissingTokenError()
-
-    parts = authorization.strip().split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        raise InvalidTokenError()
-
-    _id_token = parts[1]
-    try:
-        claims = get_current_user(authorization=_id_token)
-    except Exception as exc:
-        # Map the dependency errors to their HTTP status codes. The unverified
-        # token never reaches the provider, so prompt text is never logged.
-        from app.core.firebase import AuthUnavailableError, FirebaseConfigurationError
-
-        if isinstance(exc, (MissingTokenError, InvalidTokenError, HTTPException)):
-            raise
-        if isinstance(exc, (AuthUnavailableError, FirebaseConfigurationError)):
-            raise InternalAuthError() from exc
-        raise InternalAuthError() from exc
-
-    return claims
-
-
-class MissingTokenError(HTTPException):
-    def __init__(self) -> None:
-        super().__init__(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing Firebase ID token in Authorization header.",
-        )
-
-
-class InvalidTokenError(HTTPException):
-    def __init__(self) -> None:
-        super().__init__(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired Firebase ID token.",
-        )
-
-
-class InternalAuthError(HTTPException):
-    def __init__(self) -> None:
-        super().__init__(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication service unavailable.",
-        )
+    return result

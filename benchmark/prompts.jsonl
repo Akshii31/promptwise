@@ -1,0 +1,40 @@
+{"id": "p01", "category": "plain", "prompt": "Hi there, can you basically just write a short message to my team about the new office wifi password?"}
+{"id": "p02", "category": "plain", "prompt": "Hello, I would like you to summarize the key points of agile development in order to help a new hire."}
+{"id": "p03", "category": "plain", "prompt": "Hey there, please write a simple recipe for banana bread that is easy to follow and keep it short."}
+{"id": "p04", "category": "plain", "prompt": "Can you kindly explain what a REST API is, and also give a quick example?"}
+{"id": "p05", "category": "plain", "prompt": "Hi, basically write a polite message to reschedule a dentist appointment that I need to move."}
+{"id": "p06", "category": "plain", "prompt": "Please write a short product description for a ceramic coffee mug that is simple and friendly."}
+{"id": "p07", "category": "plain", "prompt": "Hello there, can you just draft a thank-you note to a colleague who helped with a presentation?"}
+{"id": "p08", "category": "plain", "prompt": "Please make a list of five tips for better sleep, and keep each tip to one sentence."}
+{"id": "p09", "category": "plain", "prompt": "Hi, I would like you to basically rewrite this sentence to be clearer: the meeting is soon."}
+{"id": "p10", "category": "plain", "prompt": "Kindly explain the difference between TCP and UDP in order to help a beginner."}
+{"id": "p11", "category": "code", "prompt": "Hi, please explain what this function does:\n```js\nfunction sum(a, b) {\n  return a + b;\n}\n```\nPlease keep it short."}
+{"id": "p12", "category": "code", "prompt": "Hello, can you please basically tell me why this fails?\n```py\nfor i in range(3)\n    print(i)\n```"}
+{"id": "p13", "category": "code", "prompt": "Please review this snippet and kindly suggest one improvement:\n```ts\nconst items = data.filter((x) => x.active).map((x) => x.name);\n```"}
+{"id": "p14", "category": "code", "prompt": "Hi there, please write a test for this in order to cover the empty case:\n```js\nfunction first(list) { return list[0]; }\n```"}
+{"id": "p15", "category": "code", "prompt": "Can you please explain `git rebase -i HEAD~3` and also tell me when to use it, please?"}
+{"id": "p16", "category": "code", "prompt": "Hello, I would like you to please convert this to TypeScript:\n```js\nlet count = 0;\nfunction inc() { count += 1; return count; }\n```"}
+{"id": "p17", "category": "code", "prompt": "Please basically explain what `useEffect` cleanup does, and also give one small example."}
+{"id": "p18", "category": "code", "prompt": "Hi, please fix the indentation and kindly explain the change:\n```py\ndef greet(name):\nreturn 'hi ' + name\n```"}
+{"id": "p19", "category": "code", "prompt": "Please just tell me what this CSS does, in order to help me debug a layout:\n```css\n.grid { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; }\n```"}
+{"id": "p20", "category": "code", "prompt": "Hello there, can you please write a commit message for this diff:\n```diff\n- return a + b;\n+ return a + b + c;\n```"}
+{"id": "p21", "category": "json_logs", "prompt": "Hi, please summarize this JSON and kindly list the keys:\n```json\n{\"user\": \"demo\", \"active\": true, \"count\": 12, \"tags\": [\"a\", \"b\"]}\n```"}
+{"id": "p22", "category": "json_logs", "prompt": "Please basically explain this log line in order to help me find the cause:\n```\n2024-01-01T10:00:00Z ERROR db timeout after 30s retry=2\n```"}
+{"id": "p23", "category": "json_logs", "prompt": "Hello, can you please turn this JSON into a table:\n```json\n[{\"id\": 1, \"name\": \"alpha\"}, {\"id\": 2, \"name\": \"beta\"}]\n```"}
+{"id": "p24", "category": "json_logs", "prompt": "Please kindly spot the problem in this payload and also explain the fix:\n```json\n{\"items\": [{\"qty\": 3, \"price\": 4.5}], \"total\": \"\"}\n```"}
+{"id": "p25", "category": "json_logs", "prompt": "Hi there, please write a short incident note for this log excerpt:\n```\nWARN  cache miss ratio 0.42\nERROR upload failed after 3 retries\n```"}
+{"id": "p26", "category": "json_logs", "prompt": "Can you please basically tell me what went wrong here, in order to help a teammate:\n```\nTraceback: ValueError: invalid literal for int() with base 10: 'abc'\n```"}
+{"id": "p27", "category": "json_logs", "prompt": "Please convert this JSON to YAML and please keep the order:\n```json\n{\"a\": 1, \"b\": {\"c\": [1, 2]}}\n```"}
+{"id": "p28", "category": "json_logs", "prompt": "Hello, I would like you to please explain each field of this response:\n```json\n{\"status\": \"ok\", \"latency_ms\": 250, \"cached\": false}\n```"}
+{"id": "p29", "category": "json_logs", "prompt": "Please just group these log lines by level and kindly count them:\n```\nINFO start\nINFO ready\nERROR boom\n```"}
+{"id": "p30", "category": "json_logs", "prompt": "Hey, can you please suggest a schema for this data, and also name the primary key:\n```json\n{\"order_id\": 7, \"items\": [{\"sku\": \"x1\", \"qty\": 2}]}\n```"}
+{"id": "p31", "category": "quoted_numbers_negations", "prompt": "Please write a rule that says \"never deploy on Friday\" and also explain why, please."}
+{"id": "p32", "category": "quoted_numbers_negations", "prompt": "Hi, please basically explain this quote: \"Simplicity is prerequisite for reliability.\" and also give an example."}
+{"id": "p33", "category": "quoted_numbers_negations", "prompt": "Please keep the limit at 3 retries and must not exceed 30 seconds total, and please explain the impact."}
+{"id": "p34", "category": "quoted_numbers_negations", "prompt": "Hello, can you please write copy that does not mention price, and also never promises a delivery date?"}
+{"id": "p35", "category": "quoted_numbers_negations", "prompt": "Please rewrite this so it is clearer, but do not change the number 42 or the word \"required\"."}
+{"id": "p36", "category": "quoted_numbers_negations", "prompt": "Hi there, please only list the top 5 items and please do not add any commentary."}
+{"id": "p37", "category": "quoted_numbers_negations", "prompt": "Can you kindly explain \"at most 10 MB\" and also give an example of exceeding it, please?"}
+{"id": "p38", "category": "quoted_numbers_negations", "prompt": "Please basically write a note that says the server must never be restarted at 09:00, and please keep it short."}
+{"id": "p39", "category": "quoted_numbers_negations", "prompt": "Hello, I would like you to please verify this claim: \"70% of users prefer email\" and also suggest a way to test it."}
+{"id": "p40", "category": "quoted_numbers_negations", "prompt": "Please exactly preserve the phrase \"do not track\" and also explain in one sentence, please."}

@@ -1,137 +1,213 @@
-import type { FirebaseExtensionConfig } from "../lib/firebase-config";
-import { isFirebaseConfigured } from "../lib/firebase-config";
-import { getFirebaseAuth } from "../lib/firebase";
-import { AuthClient } from "../services/auth-client";
-import type { ChromeExtensionAPI } from "../types/global-chrome.d.ts";
+/**
+ * Background service worker.
+ *
+ * The single owner of authentication. It builds the Firebase Auth instance, holds the
+ * `AuthController`, and answers auth messages from the popup and side panel. Neither
+ * UI context performs OAuth or talks to Firebase directly, so both always show the
+ * same session.
+ *
+ * The message listener is deliberately synchronous and returns `true` whenever the
+ * reply arrives later. Chrome closes the message channel as soon as a listener
+ * returns a non-`true` value, which is why an `async` listener here would drop its
+ * replies. Holding the channel open also keeps this worker alive for the duration of
+ * a sign-in, which spans an OAuth window and a backend request.
+ *
+ * `get-token` is the one reply that carries a token, and only to the requesting
+ * extension context for a single request. It is never persisted, never broadcast, and
+ * only issued for a session the backend has already verified.
+ */
 
-declare const chrome: ChromeExtensionAPI;
-declare function defineBackground(worker: () => void): void;
+import { getFirebaseAuth } from '../lib/firebase';
+import { isFirebaseConfigured, loadFirebaseConfig } from '../lib/firebase-config';
+import { AuthController } from '../services/auth-controller';
+import { AuthError } from '../services/auth-error';
+import type { AuthState } from '../services/auth-state';
+import type { IdentityApi } from '../services/google-signin';
 
-const BACKGROUND_CONFIG: FirebaseExtensionConfig = {
-    apiKey: import.meta.env.WXT_FIREBASE_API_KEY ?? "",
-    authDomain: import.meta.env.WXT_FIREBASE_AUTH_DOMAIN ?? "",
-    projectId: import.meta.env.WXT_FIREBASE_PROJECT_ID ?? "",
-    appId: import.meta.env.WXT_FIREBASE_APP_ID ?? "",
-    googleOAuthClientId: import.meta.env.WXT_GOOGLE_OAUTH_CLIENT_ID ?? "",
+export type AuthMessage =
+  | { type: 'promptwise.auth:get-state' }
+  | { type: 'promptwise.auth:get-token' }
+  | { type: 'promptwise.auth:sign-in' }
+  | { type: 'promptwise.auth:sign-out' }
+  | { type: 'promptwise.auth:state-changed'; state: AuthState };
+
+/**
+ * Reply to `get-token`. The token is an in-memory value handed to the calling extension
+ * context for one request; it is never persisted, logged, or broadcast.
+ */
+export type TokenReply = { ok: true; token: string | null };
+
+/** Reply shape for every auth request. `state` is the complete truth. */
+export type AuthReply = {
+  ok: true;
+  state: AuthState;
+  /** False when this build has no Firebase config, so the UI can explain why. */
+  configured: boolean;
 };
 
-const authClients = new Map<string, AuthClient>();
-const windowTracker = new Map<number, AuthClient>();
+let controller: AuthController | null = null;
 
-function isBackgroundAuthConfigured(): boolean {
-    return isFirebaseConfigured(BACKGROUND_CONFIG);
+function identityApi(): IdentityApi | undefined {
+  const api = chrome?.identity as unknown as IdentityApi | undefined;
+  return api;
 }
 
-async function getBackgroundAuthClient(): Promise<AuthClient | null> {
-    if (!isBackgroundAuthConfigured()) {
-        return null;
-    }
-    let client = authClients.get(chrome.runtime.id);
-    if (!client) {
-        client = new AuthClient(BACKGROUND_CONFIG);
-        client.init();
-        authClients.set(chrome.runtime.id, client);
-    }
-    return client;
-}
+/** Build the controller once per worker lifetime. */
+export function getController(): AuthController | null {
+  if (controller) return controller;
 
-async function openAuthWindow(): Promise<{ id: number }> {
-    const win = await chrome.windows.create({
-        url: chrome.runtime.getURL("auth.html"),
-        type: "popup",
-        width: 420,
-        height: 620,
-        focused: true,
-    });
-    if (!win) {
-        throw new Error("Could not create the Google sign-in window.");
-    }
-    return win;
-}
+  const config = loadFirebaseConfig();
+  if (!isFirebaseConfigured(config)) {
+    // No controller without configuration: there is nothing to sign in to, and
+    // creating one would mean inventing credentials.
+    return null;
+  }
 
-async function focusAuthWindow(windowId: number): Promise<void> {
-    try {
-        await chrome.windows.update(windowId, { focused: true });
-    } catch {
-        // The window may already be closing; open a new one in the caller.
-    }
-}
-
-async function closeAuthWindow(windowId: number): Promise<void> {
-    const windows = await chrome.windows.getAll();
-    const stillOpen = windows.some((win) => win.id === windowId);
-    if (stillOpen) {
-        await chrome.windows.remove(windowId);
-    }
-}
-
-chrome.runtime.onMessage.addListener(
-    async (message: unknown, _sender: unknown, sendResponse: (response?: unknown) => void): Promise<boolean> => {
-        if (!message || typeof message !== "object" || message === null) {
-            return false;
-        }
-        const msg = message as { type: string };
-        if (typeof msg.type !== "string") {
-            return false;
-        }
-
-        switch (msg.type) {
-            case "promptwise.auth:start": {
-                if (!isBackgroundAuthConfigured()) {
-                    sendResponse?.({ ok: false, reason: "firebase_not_configured" });
-                    return false;
-                }
-                openAuthWindow()
-                    .then((win) => {
-                        if (win) {
-                            focusAuthWindow(win.id).finally(() => {
-                                windowTracker.set(win.id, authClients.get(chrome.runtime.id)!);
-                                sendResponse?.({ ok: true, windowId: win.id });
-                            });
-                        }
-                    })
-                    .catch((error: Error) => {
-                        sendResponse?.({ ok: false, reason: error.message });
-                    });
-                return true;
-            }
-
-            case "promptwise.auth:stop": {
-                const msg = message as { windowId?: number };
-                const id = typeof msg.windowId === "number" ? msg.windowId : null;
-                if (id !== null) {
-                    closeAuthWindow(id).finally(() => {
-                        windowTracker.delete(id);
-                    });
-                }
-                return false;
-            }
-
-            case "promptwise.auth:state": {
-                const client = await getBackgroundAuthClient();
-                sendResponse?.({
-                    ok: client !== null,
-                    configured: client !== null,
-                    user: client?.current ?? null,
-                });
-                return false;
-            }
-
-            default:
-                return false;
-        }
+  const auth = getFirebaseAuth(config);
+  controller = new AuthController({
+    auth,
+    config,
+    identity: identityApi(),
+    readLastError: () => chrome?.runtime?.lastError,
+    getIdToken: async () => {
+      const user = auth.currentUser;
+      if (!user) return null;
+      // Firebase refreshes an expired ID token here; the caller never sees the
+      // refresh mechanics.
+      return user.getIdToken();
     },
-);
+  });
+  controller.initialize();
+  return controller;
+}
 
-chrome.windows.onRemoved.addListener((removedId: number) => {
-    windowTracker.delete(removedId);
-});
+export function isConfigured(): boolean {
+  return isFirebaseConfigured(loadFirebaseConfig());
+}
 
-// The service worker stays alive while the auth window is open and awaits the
-// user's result before closing it, so the interactive OAuth flow is not
-// interrupted by service-worker lifetime. `defineBackground` is provided by
-// WXT's generated types at build time; it is declared above so that the
-// module compiles in the meantime.
+function reply(state: AuthState): AuthReply {
+  return { ok: true, state, configured: isConfigured() };
+}
+
+/**
+ * Broadcast a state change to every open surface. Best effort: a surface that is not
+ * open has nothing to update and will read the state when it opens.
+ */
+function broadcast(state: AuthState): void {
+  try {
+    void chrome.runtime.sendMessage({
+      type: 'promptwise.auth:state-changed',
+      state,
+    } satisfies AuthMessage);
+  } catch {
+    // No receiver listening; the next open surface reads the current state.
+  }
+}
+
+export function handleAuthMessage(
+  message: unknown,
+  _sender: unknown,
+  sendResponse: (response?: unknown) => void,
+): boolean {
+  if (!message || typeof message !== 'object') return false;
+
+  const type = (message as { type?: unknown }).type;
+  if (typeof type !== 'string' || !type.startsWith('promptwise.auth:')) return false;
+
+  switch (type) {
+    case 'promptwise.auth:get-state': {
+      const active = getController();
+      if (!active) {
+        sendResponse(
+          reply({
+            status: 'error',
+            kind: 'not_configured',
+            message:
+              'Sign-in is not configured in this build. Add the Firebase values to extension/.env and rebuild.',
+          }),
+        );
+        return false;
+      }
+      sendResponse(reply(active.getState()));
+      return false;
+    }
+
+    case 'promptwise.auth:get-token': {
+      const active = getController();
+      // A token is only ever issued for a session the backend already accepted, so an
+      // unverified Firebase user cannot reach the optimize endpoint.
+      if (!active || active.getState().status !== 'signed-in') {
+        sendResponse({ ok: true, token: null } satisfies TokenReply);
+        return false;
+      }
+      active
+        .getIdToken()
+        .then((token) => sendResponse({ ok: true, token } satisfies TokenReply))
+        .catch(() => sendResponse({ ok: true, token: null } satisfies TokenReply));
+      return true;
+    }
+
+    case 'promptwise.auth:sign-in': {
+      const active = getController();
+      if (!active) {
+        sendResponse(
+          reply({
+            status: 'error',
+            kind: 'not_configured',
+            message:
+              'Sign-in is not configured in this build. Add the Firebase values to extension/.env and rebuild.',
+          }),
+        );
+        return false;
+      }
+
+      // Keep the channel open: the reply arrives after an OAuth window and a
+      // backend round trip.
+      active
+        .signIn()
+        .then((state) => {
+          broadcast(state);
+          sendResponse(reply(state));
+        })
+        .catch(() => {
+          // signIn() is designed not to throw; this is defensive.
+          sendResponse(reply({ status: 'signed-out' }));
+        });
+      return true;
+    }
+
+    case 'promptwise.auth:sign-out': {
+      const active = getController();
+      if (!active) {
+        sendResponse(reply({ status: 'signed-out' }));
+        return false;
+      }
+      active
+        .signOut()
+        .then((state) => {
+          broadcast(state);
+          sendResponse(reply(state));
+        })
+        .catch(() => sendResponse(reply({ status: 'signed-out' })));
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
 export default defineBackground(() => {
-    // The worker lives as long as the auth window is open.
+  chrome.runtime.onMessage.addListener(handleAuthMessage);
+
+  // Warm the controller at startup so a restored session is verified before the
+  // first surface asks for it.
+  try {
+    getController();
+  } catch (error) {
+    // A broken Firebase configuration must not take the worker down.
+    if (!(error instanceof AuthError)) {
+      // Swallow: the UI reports "sign-in unavailable" through get-state.
+    }
+  }
 });
