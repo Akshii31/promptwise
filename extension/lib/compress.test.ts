@@ -288,10 +288,10 @@ describe('ANSI escape code stripping', () => {
 });
 
 describe('trailing whitespace trimming', () => {
-  it('trims trailing spaces from each line', () => {
+  it('trims trailing spaces from each line but preserves segment final newline', () => {
     const text = 'Hello   \nWorld  \n';
     const { text: out, notes } = compressionOf(text);
-    expect(out).toBe('Hello\nWorld');
+    expect(out).toBe('Hello\nWorld\n');
     expect(notes.join(' ')).toContain('Trimmed trailing whitespace');
   });
 

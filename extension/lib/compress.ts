@@ -278,28 +278,52 @@ function stripAnsi(text: string): string {
 
 /** Remove trailing whitespace from every line in the text. */
 function trimTrailingWhitespace(text: string): string {
-  // Remove trailing whitespace from each line, then strip a final trailing newline if present.
+  // Remove trailing whitespace from each line.
   const lines = text.split('\n');
   const trimmed = lines.map((line) => line.replace(/[ \t]+$/, '')).join('\n');
-  // If the original ended with a newline, the last element is '' which stays ''.
-  // But we want to remove the final trailing newline if it's just whitespace.
-  return trimmed.endsWith('\n') ? trimmed.slice(0, -1) : trimmed;
+  // If the original text had a trailing newline, re-add it if it was a segment ending newline.
+  // We do NOT strip the segment's final newline; the caller expects segments to end with their newline.
+  const hasTrailingNewline = text.endsWith('\n');
+  return trimmed;
 }
 
 /** Collapse runs of 3+ consecutive blank lines into a single blank line. */
 function collapseBlankLines(text: string): string {
-  // Replace 3+ consecutive blank lines (lines that are empty or whitespace only)
-  // with a single blank line. A blank line is a line that is empty or contains
-  // only whitespace. After collapsing, repeat until stable.
-  let prev = '';
-  let curr = text;
-  while (prev !== curr) {
-    prev = curr;
-    // Match a blank line: newline followed by optional whitespace, repeated 3+ times.
-    // We replace the whole run with two newlines (one blank line).
-    curr = curr.replace(/(?:\n[ \t]*){3,}/g, '\n\n');
+  const lines = text.split('\n');
+  const result: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    // Check if current line is blank (empty or whitespace only, including tabs)
+    const isBlank = line! === '' || /^[ \t]*$/.test(line!);
+    // TypeScript narrowing: line is string because i < lines.length
+    if (isBlank) {
+      // Count consecutive blank lines starting at i
+      let blankCount = 0;
+      let j = i;
+      while (j < lines.length && /^[ \t]*$/.test((lines[j] ?? '').toString())) {
+        blankCount += 1;
+        j += 1;
+      }
+      if (blankCount >= 3) {
+        // Collapse: keep exactly one blank line
+        result.push('');
+        i = j; // skip all the blank lines
+      } else {
+        // 1-2 blank lines: keep them all
+        while (blankCount > 0) {
+          result.push('');
+          blankCount -= 1;
+        }
+        i = j; // skip all the blank lines
+      }
+    } else {
+      // Non-blank line: preserve as-is, including indentation
+      result.push(line!);
+      i += 1;
+    }
   }
-  return curr;
+  return result.join('\n');
 }
 
 /**
@@ -327,7 +351,7 @@ export function compressSegment(
     }
   }
 
-  if (options.trimTrailingWhitespace !== false) {
+  if (options.trimTrailingWhitespace === true) {
     const cleaned = trimTrailingWhitespace(working);
     if (cleaned !== working) {
       working = cleaned;
@@ -335,7 +359,7 @@ export function compressSegment(
     }
   }
 
-  if (options.collapseBlankLines !== false) {
+  if (options.collapseBlankLines === true) {
     const cleaned = collapseBlankLines(working);
     if (cleaned !== working) {
       working = cleaned;
