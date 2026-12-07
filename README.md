@@ -101,3 +101,43 @@ The AI provider's own data-retention policy applies to what it receives; PromptW
 not claim that a third-party provider ignores the request. See
 [the OpenAI API data policy](https://platform.openai.com/docs/guides/your-data) for
 current terms.
+
+## Run it locally in 5 steps
+
+1. **Start the backend**
+   ```bash
+   cd backend
+   python -m app check_env
+   # Set missing vars from .env.example
+   python -m app --reload
+   # Verify: http://127.0.0.1:8000/health
+   ```
+
+2. **Check WXT environment variables**
+   ```bash
+   cd extension
+   npm run check:wxt
+   # Set missing WXT_* vars
+   ```
+
+3. **Install and run the extension**
+   ```bash
+   cd extension
+   npm install
+   npm run dev
+   # Load unpacked at chrome://extensions
+   ```
+
+4. **Test the optimization flow**
+   - Paste a prompt in the extension popup
+   - View the before/after comparison
+   - Verify token savings and protected details
+   ```
+
+5. **Run the full suite**
+   ```bash
+   # Backend
+   cd backend && python -m pytest
+   # Extension
+   cd extension && npm test
+   ```

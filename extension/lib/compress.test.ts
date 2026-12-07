@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { compressSegment, restorePayloads } from '@/lib/compress';
 import { optimizeLocally } from '@/lib/rules';
 
-const ALL_ON = { minifyJson: true, collapseRepeatedLogs: true, dedupeBlocks: true };
+const ALL_ON = { minifyJson: true, collapseRepeatedLogs: true, dedupeBlocks: true, stripAnsi: true, trimTrailingWhitespace: true, collapseBlankLines: true };
 
 /**
  * Compress and restore, so a test reads the text a user would actually see. Each
@@ -250,5 +250,136 @@ describe('what compression must never touch', () => {
     expect(changeSummary.join(' ')).not.toContain('Minified');
     expect(changeSummary.join(' ')).not.toContain('Collapsed');
     expect(changeSummary.join(' ')).not.toContain('duplicated block');
+  });
+});
+
+describe('ANSI escape code stripping', () => {
+  it('strips ANSI color codes', () => {
+    const text = '\x1b[31mRed text\x1b[0m';
+    const { text: out, notes } = compressionOf(text);
+    expect(out).toBe('Red text');
+    expect(notes.join(' ')).toContain('Stripped ANSI');
+  });
+
+  it('strips multiple ANSI sequences', () => {
+    const text = '\x1b[32mGreen\x1b[0m \x1b[34mBlue\x1b[0m';
+    const { text: out } = compressionOf(text);
+    expect(out).toBe('Green Blue');
+  });
+
+  it('does not strip numbers or negations', () => {
+    const text = 'There are 5 items, never remove them';
+    const { text: out } = compressionOf(text);
+    expect(out).toBe(text);
+  });
+
+  it('does not fire when no ANSI codes present', () => {
+    const text = 'Plain text without codes';
+    const { text: out, notes } = compressionOf(text);
+    expect(out).toBe(text);
+    expect(notes.join(' ')).not.toContain('Stripped ANSI');
+  });
+
+  it('can be switched off', () => {
+    const text = '\x1b[31mRed\x1b[0m';
+    const { text: out } = compressionOf(text, { ...ALL_ON, stripAnsi: false });
+    expect(out).toBe(text);
+  });
+});
+
+describe('trailing whitespace trimming', () => {
+  it('trims trailing spaces from each line', () => {
+    const text = 'Hello   \nWorld  \n';
+    const { text: out, notes } = compressionOf(text);
+    expect(out).toBe('Hello\nWorld');
+    expect(notes.join(' ')).toContain('Trimmed trailing whitespace');
+  });
+
+  it('does not trim leading spaces', () => {
+    const text = '  Hello\n  World';
+    const { text: out } = compressionOf(text);
+    expect(out).toBe(text);
+  });
+
+  it('does not fire when no trailing whitespace', () => {
+    const text = 'Hello\nWorld';
+    const { text: out, notes } = compressionOf(text);
+    expect(out).toBe(text);
+    expect(notes.join(' ')).not.toContain('Trimmed trailing whitespace');
+  });
+
+  it('can be switched off', () => {
+    const text = 'Hello   \nWorld  ';
+    const { text: out } = compressionOf(text, { ...ALL_ON, trimTrailingWhitespace: false });
+    expect(out).toBe(text);
+  });
+});
+
+describe('blank line collapsing', () => {
+  it('collapses 3+ blank lines to 1', () => {
+    const text = 'A\n\n\n\nB';
+    const { text: out, notes } = compressionOf(text);
+    expect(out).toBe('A\n\nB');
+    expect(notes.join(' ')).toContain('Collapsed runs of 3+ blank lines');
+  });
+
+  it('leaves 1-2 blank lines alone', () => {
+    const text = 'A\n\nB\n\nC';
+    const { text: out } = compressionOf(text);
+    // 1 blank line between A and B stays, 2 blank lines between B and C stays (but 2 < 3 so stays)
+    expect(out).toBe(text);
+  });
+
+  it('does not fire when no 3+ blank lines', () => {
+    const text = 'A\n\nB';
+    const { text: out, notes } = compressionOf(text);
+    expect(out).toBe(text);
+    expect(notes.join(' ')).not.toContain('Collapsed runs of 3+ blank lines');
+  });
+
+  it('can be switched off', () => {
+    const text = 'A\n\n\n\nB';
+    const { text: out } = compressionOf(text, { ...ALL_ON, collapseBlankLines: false });
+    expect(out).toBe(text);
+  });
+});
+
+describe('log-run collapse with blank lines between', () => {
+  it('collapses identical lines separated only by blank lines', () => {
+    const text = [
+      '2024-01-01T10:00:00Z WARN retrying upload',
+      '',
+      '2024-01-01T10:00:01Z WARN retrying upload',
+      '',
+      '2024-01-01T10:00:02Z WARN retrying upload',
+    ].join('\n');
+    const { text: out } = compressionOf(text);
+    expect(out).toContain('(repeated 3 times');
+  });
+
+  it('keeps first and last timestamps', () => {
+    const text = [
+      '2024-01-01T10:00:00Z WARN retrying upload',
+      '',
+      '2024-01-01T10:00:01Z WARN retrying upload',
+      '',
+      '2024-01-01T10:00:02Z WARN retrying upload',
+    ].join('\n');
+    const { text: out } = compressionOf(text);
+    expect(out).toContain('2024-01-01T10:00:00Z');
+    expect(out).toContain('2024-01-01T10:00:02Z');
+  });
+
+  it('does not collapse when lines differ', () => {
+    const text = [
+      '2024-01-01T10:00:00Z WARN retrying upload',
+      '',
+      '2024-01-01T10:00:01Z WARN retrying download',
+      '',
+      '2024-01-01T10:00:02Z WARN retrying upload',
+    ].join('\n');
+    const { text: out } = compressionOf(text);
+    // Should not collapse because bodies differ
+    expect(out).not.toContain('(repeated');
   });
 });

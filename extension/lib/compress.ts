@@ -34,6 +34,12 @@ export type CompressionOptions = {
   collapseRepeatedLogs?: boolean;
   /** Keep one copy of an exactly duplicated block. Default true. */
   dedupeBlocks?: boolean;
+  /** Strip ANSI escape codes from the prose. Default true. */
+  stripAnsi?: boolean;
+  /** Trim trailing whitespace from each line. Default true. */
+  trimTrailingWhitespace?: boolean;
+  /** Collapse runs of 3+ blank lines into 1. Default true. */
+  collapseBlankLines?: boolean;
 };
 
 export type CompressionResult = {
@@ -185,16 +191,26 @@ function collapseLogs(segment: string): {
     }
 
     // Consecutive lines with exactly the same body but their own timestamp.
-    let end = index;
+    // Lines separated only by blank lines also count as part of the same run.
+    // repeatCount only counts lines that match the body (not blank lines).
+    let repeatCount = 1;
+    let lastMatchedIndex = index;
     let lastStamp = prefix.trim();
-    while (end + 1 < lines.length) {
-      const next = TIMESTAMP_PREFIX.exec(lines[end + 1]!);
-      if (!next || lines[end + 1]!.slice(next[1]!.length) !== body) break;
-      end += 1;
+    while (true) {
+      let nextIndex = lastMatchedIndex + 1;
+      // Skip blank lines between matching lines.
+      while (nextIndex < lines.length && lines[nextIndex]!.trim() === '') {
+        nextIndex += 1;
+      }
+      if (nextIndex >= lines.length) break;
+      const next = TIMESTAMP_PREFIX.exec(lines[nextIndex]!);
+      if (!next || lines[nextIndex]!.slice(next[1]!.length) !== body) break;
+      repeatCount += 1;
+      lastMatchedIndex = nextIndex;
       lastStamp = next[1]!.trim();
     }
 
-    const repeats = end - index + 1;
+    const repeats = repeatCount;
     if (repeats < MIN_REPEATS) {
       index += 1;
       continue;
@@ -202,14 +218,14 @@ function collapseLogs(segment: string): {
 
     // Replace the run with its first line plus a marker naming the count and last stamp.
     const start = starts[index]!;
-    const stop = starts[end]! + lines[end]!.length;
+    const stop = starts[lastMatchedIndex]! + lines[lastMatchedIndex]!.length;
     edits.push({
       start,
       end: stop,
       replacement: `${line} (repeated ${repeats} times, last at ${lastStamp})`,
     });
     collapsed += repeats - 1;
-    index = end + 1;
+    index = lastMatchedIndex + 1;
   }
 
   return { text: segment, collapsed, edits };
@@ -254,6 +270,38 @@ function dedupeBlocks(segment: string): { text: string; removed: number; edits: 
 
 // ---------------------------------------------------------------------------
 
+/** Strip ANSI escape codes left behind by some loggers or terminal tools. */
+function stripAnsi(text: string): string {
+  // CSI sequences (color, cursor, erase) and OSC sequences (title, etc.)
+  return text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+}
+
+/** Remove trailing whitespace from every line in the text. */
+function trimTrailingWhitespace(text: string): string {
+  // Remove trailing whitespace from each line, then strip a final trailing newline if present.
+  const lines = text.split('\n');
+  const trimmed = lines.map((line) => line.replace(/[ \t]+$/, '')).join('\n');
+  // If the original ended with a newline, the last element is '' which stays ''.
+  // But we want to remove the final trailing newline if it's just whitespace.
+  return trimmed.endsWith('\n') ? trimmed.slice(0, -1) : trimmed;
+}
+
+/** Collapse runs of 3+ consecutive blank lines into a single blank line. */
+function collapseBlankLines(text: string): string {
+  // Replace 3+ consecutive blank lines (lines that are empty or whitespace only)
+  // with a single blank line. A blank line is a line that is empty or contains
+  // only whitespace. After collapsing, repeat until stable.
+  let prev = '';
+  let curr = text;
+  while (prev !== curr) {
+    prev = curr;
+    // Match a blank line: newline followed by optional whitespace, repeated 3+ times.
+    // We replace the whole run with two newlines (one blank line).
+    curr = curr.replace(/(?:\n[ \t]*){3,}/g, '\n\n');
+  }
+  return curr;
+}
+
 /**
  * Compress the payloads in one prose segment (a stretch with no fenced code).
  *
@@ -267,10 +315,41 @@ export function compressSegment(
   const notes: string[] = [];
   let nextIndex = startIndex;
 
+  // Apply the simple, whole-text transformations first, so the edit-based rules
+  // (JSON, logs, blocks) operate on the cleaned text.
+  let working = segment;
+
+  if (options.stripAnsi !== false) {
+    const cleaned = stripAnsi(working);
+    if (cleaned !== working) {
+      working = cleaned;
+      notes.push('Stripped ANSI escape codes.');
+    }
+  }
+
+  if (options.trimTrailingWhitespace !== false) {
+    const cleaned = trimTrailingWhitespace(working);
+    if (cleaned !== working) {
+      working = cleaned;
+      notes.push('Trimmed trailing whitespace.');
+    }
+  }
+
+  if (options.collapseBlankLines !== false) {
+    const cleaned = collapseBlankLines(working);
+    if (cleaned !== working) {
+      working = cleaned;
+      notes.push('Collapsed runs of 3+ blank lines to 1.');
+    }
+  }
+
   const edits: Edit[] = [];
 
+  // All edit-based rules work against `working`, which already had the
+  // simple transformations applied above.
+
   if (options.minifyJson !== false) {
-    const { edits: jsonEdits, changed } = compressJson(segment);
+    const { edits: jsonEdits, changed } = compressJson(working);
     if (changed > 0) {
       edits.push(...jsonEdits);
       notes.push(
@@ -282,7 +361,7 @@ export function compressSegment(
   }
 
   if (options.collapseRepeatedLogs !== false) {
-    const { edits: logEdits, collapsed } = collapseLogs(segment);
+    const { edits: logEdits, collapsed } = collapseLogs(working);
     if (collapsed > 0) {
       edits.push(...logEdits);
       notes.push(
@@ -294,7 +373,7 @@ export function compressSegment(
   }
 
   if (options.dedupeBlocks !== false) {
-    const { edits: blockEdits, removed } = dedupeBlocks(segment);
+    const { edits: blockEdits, removed } = dedupeBlocks(working);
     if (removed > 0) {
       edits.push(...blockEdits);
       notes.push(
@@ -305,7 +384,7 @@ export function compressSegment(
     }
   }
 
-  if (edits.length === 0) return { text: segment, payloads: [], notes };
+  if (edits.length === 0) return { text: working, payloads: [], notes };
 
   // Apply the edits right-to-left so earlier offsets stay valid, dropping any that
   // overlap an already applied one (the JSON and log rules can both claim a line).
@@ -320,7 +399,7 @@ export function compressSegment(
     nextIndex += 1;
   }
 
-  let text = segment;
+  let text = working;
   for (const { edit, index } of accepted) {
     payloads.push(edit.replacement);
     text =
@@ -331,3 +410,4 @@ export function compressSegment(
 
   return { text, payloads, notes };
 }
+

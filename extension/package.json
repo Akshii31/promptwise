@@ -1,20 +1,21 @@
 {
   "name": "promptwise-extension",
-  "description": "PromptWise — make prompts smarter, shorter and more token-efficient without losing what matters.",
+  "description": "PromptWise \u00e2\u20ac\u201d make prompts smarter, shorter and more token-efficient without losing what matters.",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "wxt",
     "dev:firefox": "wxt -b firefox",
-    "build": "wxt build",
-    "build:firefox": "wxt build -b firefox",
+    "build": "npm run check:wxt && wxt build",
+    "build:firefox": "npm run check:wxt && wxt build -b firefox",
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
     "compile": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "postinstall": "wxt prepare"
+    "postinstall": "wxt prepare",
+    "check:wxt": "node check_wxt.mjs"
   },
   "dependencies": {
     "react": "^19.2.4",

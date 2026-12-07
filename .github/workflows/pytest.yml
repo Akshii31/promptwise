@@ -1,0 +1,47 @@
+name: Run Checks on PR
+
+on:
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  backend:
+    name: Backend Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          cd backend
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run pytest
+        run: |
+          cd backend
+          python -m pytest
+
+  extension:
+    name: Extension Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: |
+          cd extension
+          npm ci
+      - name: Compile TypeScript
+        run: |
+          cd extension
+          WXT_API_BASE_URL=ci-placeholder\n          WXT_FIREBASE_API_KEY=ci-placeholder\n          WXT_FIREBASE_AUTH_DOMAIN=ci-placeholder\n          WXT_FIREBASE_PROJECT_ID=ci-placeholder\n          WXT_FIREBASE_APP_ID=ci-placeholder\n          WXT_GOOGLE_OAUTH_CLIENT_ID=ci-placeholder\n          npm run compile
+      - name: Run vitest
+        run: |
+          cd extension
+          WXT_API_BASE_URL=ci-placeholder\n          WXT_FIREBASE_API_KEY=ci-placeholder\n          WXT_FIREBASE_AUTH_DOMAIN=ci-placeholder\n          WXT_FIREBASE_PROJECT_ID=ci-placeholder\n          WXT_FIREBASE_APP_ID=ci-placeholder\n          WXT_GOOGLE_OAUTH_CLIENT_ID=ci-placeholder\n          npm run test

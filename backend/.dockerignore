@@ -1,0 +1,18 @@
+# Docker ignore file for backend
+.env
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+*.egg-info
+*.dist-info
+.pytest_cache
+tests
+.git
+.gitignore
+README.md
+Dockerfile
+.dockerignore
+requirements.txt
+venv
+.env.example

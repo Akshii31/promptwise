@@ -283,7 +283,7 @@ function percentSaved(before: number, after: number): number {
 }
 
 /** `node benchmark/run.ts --file <path>`: summarise one local file, by default. */
-function runSingleFile(path: string): number {
+function runSingleFile(path: string, explain: boolean): number {
   const absolute = resolve(process.cwd(), path);
   let text: string;
   try {
@@ -308,14 +308,72 @@ function runSingleFile(path: string): number {
 
   const before = counts.get('before')!;
   const after = counts.get('after')!;
+  const saved = before - after;
+  const pct = percentSaved(before, after);
+
+  // Headline token counts
   console.log(`tokens before:  ${before}`);
   console.log(`tokens after:   ${after}`);
-  console.log(`tokens saved:   ${before - after}`);
-  console.log(`percent saved:  ${percentSaved(before, after)}%`);
-  console.log('changes:');
-  if (outcome.changeSummary.length === 0) console.log('  (none)');
-  for (const line of outcome.changeSummary) console.log(`  - ${line}`);
-  for (const warning of outcome.warnings) console.log(`  ! ${warning}`);
+  console.log(`tokens saved:   ${saved}`);
+  console.log(`percent saved:  ${pct}%`);
+
+  if (explain) {
+    // Show per-rule breakdown: each compression rule's token savings when tested alone
+    const ALL_OFF = { minifyJson: false, collapseRepeatedLogs: false, dedupeBlocks: false, stripAnsi: false, trimTrailingWhitespace: false, collapseBlankLines: false };
+    const COMPRESSION_RULES = [
+      { key: 'minifyJson', label: 'JSON minify' },
+      { key: 'collapseRepeatedLogs', label: 'log-run collapse' },
+      { key: 'dedupeBlocks', label: 'duplicate-block removal' },
+      { key: 'stripAnsi', label: 'ANSI strip' },
+      { key: 'trimTrailingWhitespace', label: 'trailing whitespace trim' },
+      { key: 'collapseBlankLines', label: 'blank line collapse' },
+    ] as const;
+
+    // Baseline: tokens with NO compression rules at all (prose only)
+    const baselineOutcome = optimizeLocally(text, 'concise', ALL_OFF);
+    const baselineCounts = tokenize([
+      { id: 'before', text },
+      { id: 'after', text: baselineOutcome.optimizedPrompt },
+    ]);
+    const baselineBefore = baselineCounts.get('before')!;
+    const baselineAfter = baselineCounts.get('after')!;
+    const baselineSaved = baselineBefore - baselineAfter;
+
+    console.log('\nPer-rule breakdown:');
+    for (const rule of COMPRESSION_RULES) {
+      // Test this rule alone, all others off
+      const ruleOutcome = optimizeLocally(text, 'concise', { ...ALL_OFF, [rule.key]: true });
+      const ruleCounts = tokenize([
+        { id: 'before', text },
+        { id: 'after', text: ruleOutcome.optimizedPrompt },
+      ]);
+      const ruleBefore = ruleCounts.get('before')!;
+      const ruleAfter = ruleCounts.get('after')!;
+      const ruleSaved = baselineAfter - ruleAfter;  // tokens this rule saves vs baseline
+      // (positive means rule reduces tokens further from the baseline)
+
+      // Candidate lines seen (non-empty lines)
+      const lineCount = (text.match(/^[^\n\r]+$/gm) ?? []).length;
+
+      // Why it didn't fire: if ruleSaved <= 0, explain why
+      let why: string;
+      if (ruleSaved <= 0) {
+        why = 'no applicable content';
+        if (rule.key === 'minifyJson') {
+          why = 'no parseable JSON found';
+        } else if (rule.key === 'collapseRepeatedLogs') {
+          why = 'no repeated log runs of 3+';
+        } else if (rule.key === 'dedupeBlocks') {
+          why = 'no duplicated blocks (80+ chars)';
+        }
+      } else {
+        why = 'fired (saved tokens)';
+      }
+      console.log(`  ${rule.label}: ${ruleSaved} tokens saved, ~${lineCount} candidate lines, why: ${why}`);
+    }
+    // Show prose rewrite savings (filler removal, greetings, etc.)
+    console.log(`  prose rewrites: ${baselineSaved} tokens saved`);
+  }
 
   // File mode prints no content and writes nothing; it only reads the one file.
   return 0;
@@ -362,8 +420,11 @@ function main() {
     { key: 'minifyJson', label: 'JSON minify' },
     { key: 'collapseRepeatedLogs', label: 'log-run collapse' },
     { key: 'dedupeBlocks', label: 'duplicate-block removal' },
+    { key: 'stripAnsi', label: 'ANSI strip' },
+    { key: 'trimTrailingWhitespace', label: 'trailing whitespace trim' },
+    { key: 'collapseBlankLines', label: 'blank line collapse' },
   ] as const;
-  const ALL_OFF = { minifyJson: false, collapseRepeatedLogs: false, dedupeBlocks: false };
+  const ALL_OFF = { minifyJson: false, collapseRepeatedLogs: false, dedupeBlocks: false, stripAnsi: false, trimTrailingWhitespace: false, collapseBlankLines: false };
 
   const attributionPairs: { id: string; text: string }[] = [];
   for (const { entry } of optimized) {
@@ -464,6 +525,8 @@ function main() {
 }
 
 const FILE_FLAG = process.argv.indexOf('--file');
+  const EXPLAIN_FLAG = process.argv.indexOf('--explain');
+
 if (FILE_FLAG !== -1) {
   // Argument handling is strict: a missing path is a usage error, not an empty run.
   const path = process.argv[FILE_FLAG + 1];
@@ -471,7 +534,7 @@ if (FILE_FLAG !== -1) {
     console.error('Usage: node benchmark/run.ts --file <path>');
     process.exitCode = 2;
   } else {
-    process.exitCode = runSingleFile(path);
+    process.exitCode = runSingleFile(path, EXPLAIN_FLAG !== -1);
   }
 } else {
   main();
