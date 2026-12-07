@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { compressSegment, restorePayloads } from '@/lib/compress';
 import { optimizeLocally } from '@/lib/rules';
 
-const ALL_ON = { minifyJson: true, collapseRepeatedLogs: true, dedupeBlocks: true, stripAnsi: true, trimTrailingWhitespace: true, collapseBlankLines: true };
+const ALL_ON = { minifyJson: true, collapseRepeatedLogs: true, collapseRepeatedLines: true, dedupeBlocks: true, stripAnsi: true, trimTrailingWhitespace: true, collapseBlankLines: true };
 
 /**
  * Compress and restore, so a test reads the text a user would actually see. Each

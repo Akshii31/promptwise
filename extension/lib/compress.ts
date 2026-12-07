@@ -39,6 +39,8 @@ export type CompressionOptions = {
   /** Trim trailing whitespace from each line. Default true. */
   trimTrailingWhitespace?: boolean;
   /** Collapse runs of 3+ blank lines into 1. Default true. */
+  /** Collapse runs of 3+ identical lines (blank lines between them are allowed), with no timestamp needed. Short lines such as '}' or '---' never qualify. Default true. */
+  collapseRepeatedLines?: boolean;
   collapseBlankLines?: boolean;
 };
 
@@ -270,6 +272,64 @@ function dedupeBlocks(segment: string): { text: string; removed: number; edits: 
 
 // ---------------------------------------------------------------------------
 
+/*** Collapse runs of 3+ identical lines (blank lines between them are allowed), with no timestamp needed. Short lines such as "}" or "---" never qualify. */
+const MIN_LINE_CHARS = 10;
+const MIN_LINE_REPEATS = 3;
+
+/** Collapse runs of 3+ identical lines (blank lines between them are allowed), with no timestamp needed. Short lines such as "}" or "---" never qualify. */
+function collapseRepeatedLines(segment: string): { collapsed: number; edits: Edit[] } {
+  const edits: Edit[] = [];
+  let collapsed = 0;
+
+  const lines = segment.split('\n');
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index]!;
+    if (line.replace(/\s/g, "").length < MIN_LINE_CHARS) {
+      index += 1;
+      continue;
+    }
+
+    let repeats = 1;
+    let last = index;
+    let probe = index + 1;
+    while (probe < lines.length) {
+      if (lines[probe]!.trim() === "") {
+        probe += 1;
+        continue;
+      }
+      if (lines[probe] !== line) break;
+      repeats += 1;
+      last = probe;
+      probe += 1;
+    }
+
+    if (repeats < MIN_LINE_REPEATS) {
+      index += 1;
+      continue;
+    }
+
+    const eol = line.endsWith('\r') ? '\r' : "";
+    const visible = eol ? line.slice(0, -1) : line;
+    edits.push({
+      start: starts[index]!,
+      end: starts[last]! + lines[last]!.length,
+      replacement: `${visible} (repeated ${repeats} times)${eol}`,
+    });
+    collapsed += repeats - 1;
+    index = last + 1;
+  }
+
+  return { collapsed, edits };
+}
+
 /** Strip ANSI escape codes left behind by some loggers or terminal tools. */
 function stripAnsi(text: string): string {
   // CSI sequences (color, cursor, erase) and OSC sequences (title, etc.)
@@ -393,6 +453,14 @@ export function compressSegment(
           ? 'Collapsed 1 repeated log line, keeping the first and last timestamps.'
           : `Collapsed ${collapsed} repeated log lines, keeping the first and last timestamps.`,
       );
+    }
+  }
+
+  if (options.collapseRepeatedLines !== false) {
+    const { edits: lineEdits, collapsed } = collapseRepeatedLines(working);
+    if (collapsed > 0) {
+      edits.push(...lineEdits);
+      notes.push(`Collapsed ${collapsed} repeated identical line${collapsed === 1 ? '' : 's'}.`);
     }
   }
 
