@@ -383,3 +383,55 @@ describe('log-run collapse with blank lines between', () => {
     expect(out).not.toContain('(repeated');
   });
 });
+
+describe('regression: formatting rules', () => {
+  it('keeps the final newline so a following fence stays on its own line', () => {
+    const { text: out } = compressionOf('intro text   \n', ALL_ON);
+    expect(out).toBe('intro text\n');
+  });
+
+  it('keeps the indentation of the line after a blank run', () => {
+    const { text: out } = compressionOf('a\n\n\n\n    b', ALL_ON);
+    expect(out).toBe('a\n\n    b');
+  });
+});
+
+describe('repeated identical lines without timestamps', () => {
+  const line = '> components/Foo.test.tsx [queued]';
+
+  it('collapses identical lines separated by blank lines', () => {
+    const text = [line, '', line, '', line, '', line, 'done'].join('\n');
+    const { text: out, notes } = compressionOf(text, ALL_ON);
+    expect(out).toContain(`${line} (repeated 4 times)`);
+    expect(out).toContain('done');
+    expect(out.length).toBeLessThan(text.length);
+    expect(notes.join(' ')).toContain('repeated identical line');
+  });
+
+  it('does not collapse only two repeats', () => {
+    const text = [line, line, 'something else here'].join('\n');
+    expect(compressionOf(text, ALL_ON).text).toBe(text);
+  });
+
+  it('does not collapse short lines like a closing brace', () => {
+    const text = ['}', '}', '}', '}'].join('\n');
+    expect(compressionOf(text, ALL_ON).text).toBe(text);
+  });
+
+  it('does not collapse lines that differ', () => {
+    const text = [`${line} a`, `${line} b`, `${line} c`].join('\n');
+    expect(compressionOf(text, ALL_ON).text).toBe(text);
+  });
+
+  it('can be switched off', () => {
+    const text = [line, '', line, '', line, '', line].join('\n');
+    const { text: out } = compressionOf(text, { ...ALL_ON, collapseRepeatedLines: false });
+    expect(out).toBe(text);
+  });
+
+  it('never collapses inside a fenced code block', () => {
+    const fenced = '```\n' + [line, line, line, line].join('\n') + '\n```';
+    const { optimizedPrompt } = optimizeLocally(`Run this:\n${fenced}\n`, 'concise');
+    expect(optimizedPrompt).toContain(fenced);
+  });
+});
